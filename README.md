@@ -2,6 +2,8 @@
 
 本版新增应用广场、版本化运行时、工具策略、评测与可观测管理。使用前请阅读[控制台操作和边界](CONSOLE.md)，特别是首次启用 MCP 策略的影响。
 
+管理端 R4 的 openEuler Linux 6.6 预检、SQLite 一致备份与回滚、缓存边界及离线回放见 [Token 治理](TOKEN_GOVERNANCE.md)。
+
 ## 集成版说明
 
 服务端依赖 ReMe、OpenJudge、OpenTelemetry SDK 和 AgentLoop 官方 Python 客户端。默认不启用外部控制面及 OTLP 导出。未包含内网大模型、AgentLoop 服务端、Grafana、Collector 和容器集群。所有实际调用均需配好对应内网服务。JEV 本轮未接入。已移除 Piccolo，未引入 AgentTeams。
@@ -17,7 +19,7 @@
 在仓库根目录执行以下命令。请在受控终端生成令牌，命令会输出新令牌，同名重签会撤销旧令牌。
 
 ```sh
-sh install.sh
+PIP_CONFIG_FILE=/dev/null sh install.sh
 sh start.sh admin demo owner
 sh start.sh user demo analyst
 sh start.sh
@@ -46,7 +48,7 @@ services.json 初始为空。以 services.example.json 为参考，为每个租�
 
 - Harness 载入智能体模板与技能，使用真实 AgentScope 2.0.13 Agent.reply，默认不授予本机文件或命令执行工具。对话输入包括该会话近期历史、本人记忆和匹配知识片段。记忆来自手工新增及用户主动勾选保存的模型答复，按租户和成员持久化，调用 ReMe 的 BM25 排序后注入会话。
 - SOP 每行一个步骤，最多十步，按顺序调用模型并将前一步输出加入后续上下文。已完成任务可保存指令为 SOP。夜间任务按北京时间每日入队一次，跨午夜沿用前日窗口。负载采用 1 分钟系统 load average 除以逻辑 CPU 数，不能代替集群 GPU 利用率。入队后按租户并发和会话互斥执行。超过 30 分钟仍未完成标记 unknown，不自动重发有副作用的调用。任务调度为单机多 Worker。
-- 精确缓存默认关闭。命中需租户、成员、会话、模型、请求上下文、方式、网关和策略版本一致，保存一小时。普通对话的历史变化会导致未命中。可用同一会话连续运行相同单步 SOP 复测。节省量采用命中记录的历史用量作为估算，没有实测数据不计入。计费页只做内部单价换算。
+- 精确缓存默认关闭。默认按租户、成员、会话、模型、请求上下文、方式、网关和策略版本隔离，最长一小时。管理员可为普通简单问答开启同成员跨会话精确复用。普通对话的历史变化会导致未命中。可用同一会话连续运行相同单步 SOP 复测。节省量采用命中记录的历史用量作为估算，没有实测数据不计入。计费页只做内部单价换算。
 - 批量评测的下框使用 JSON 数组，例如 [{"input":"1+1","expected":"2"},{"input":"2+2","expected":"4"}]，每批最多六条。提示词优化用首条作训练样例，其他样例比较原始与候选提示词。仅计算严格一致率，结果不自动上线。该功能独立于 AgentLoop 服务。
 - 内网 MCP 接入使用 Streamable HTTP，仅允许配置中的工具名。管理员可直接测试。用户在首页选 MCP 并输入 {"name":"catalog_lookup","arguments":{}}。工具侧仍须执行授权、限额和租户隔离。
 - 每个任务通过 Trace ID 关联运行时、网关选择、模型、记忆、知识库、工具或沙箱的本地耗时和异常类型。/metrics 需租户管理员 Bearer 身份，使用专用受控账号并限制采集端访问。仅导入 Grafana-AgentOps.json 到内网 Grafana，选择该租户的 Prometheus 数据源。外部服务内部跨度和完整跨进程追踪需另行集成。

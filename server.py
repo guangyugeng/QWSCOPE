@@ -53,6 +53,8 @@ def init():
         create table if not exists spans(id text,layer text,start real,ms real,status text,note text);
         create table if not exists timers(id text primary key,t text,u text,sid text,body text,last text);
         create table if not exists cache(t text,u text,sid text,hash text,answer text,tokens int,expires real,primary key(t,u,sid,hash));
+        create index if not exists cache_expires on cache(expires);
+        create index if not exists jobs_session_history on jobs(sid, created desc) where status='done';
         create table if not exists reviews(id text primary key,reviewer text,verdict text,note text,at real);
         create table if not exists audit(t text,u text,action text,at real);
         """)
@@ -237,6 +239,7 @@ def execute(r):
         )
     text = j["text"]
     used = saved = 0
+    meter = None
     model = ""
     out = ""
     status = "done"
@@ -488,22 +491,27 @@ def execute(r):
                     out = meter.tool("检索","ReMe",text,
                         lambda: dump(dict(engine="ReMe BM25", matches=recall(docs("记忆库"), text))))
             else:
-                layer = "Memory"
-                with span(k, layer) as memspan:
-                    memory = meter.tool("检索","记忆库",text,
-                        lambda: recall(docs("记忆库"), text, 5))
-                    memspan.set_attribute("memory.engine", "ReMe BM25")
-                    memspan.set_attribute("memory.hits", len(memory))
-                layer = "Knowledge"
-                with span(k, layer):
-                    words = set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", text.lower()))
+                skip_retrieval = (mode == "评测" or (mode != "检索" and limits.optimize
+                                   and (limits.top_k == 0 or limits.retrieval == 0)))
+                memory, matches = [], []
+                if not skip_retrieval:
+                    layer = "Memory"
+                    with span(k, layer) as memspan:
+                        memory = meter.tool("检索","记忆库",text,
+                            lambda: recall(docs("记忆库"), text, 5))
+                        memspan.set_attribute("memory.engine", "ReMe BM25")
+                        memspan.set_attribute("memory.hits", len(memory))
+                    layer = "Knowledge"
+                    with span(k, layer):
+                        words = set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", text.lower()))
 
-                    def score(x):
-                        return sum(w in (x["name"] + x["body"]).lower() for w in words)
+                        def score(x):
+                            contents = (x["name"] + x["body"]).lower()
+                            return sum(w in contents for w in words)
 
-                    matches = meter.tool("检索","知识库与记忆合并",text,lambda: sorted(
-                        filter(score, docs("知识库") + memory), key=score, reverse=True
-                    )[:max(5, limits.top_k) if limits.optimize and mode != "检索" else 5])
+                        matches = meter.tool("检索","知识库与记忆合并",text,lambda: sorted(
+                            filter(score, docs("知识库") + memory), key=score, reverse=True
+                        )[:max(5, limits.top_k) if limits.optimize and mode != "检索" else 5])
                 if mode == "检索":
                     out = (
                         "\n\n".join(x["name"] + " · " + x["body"] for x in matches)
@@ -524,7 +532,7 @@ def execute(r):
                                 if x["name"] == j["skill"]
                             ),
                             "",
-                        )
+                        ) if j["skill"] else ""
                         context = dump(
                             dict(memory=memory, knowledge=matches, skill=skill)
                         )[:6500]
@@ -536,6 +544,7 @@ def execute(r):
                                     (s,),
                                 )
                             ]
+                        history_tail = dump(history[::-1])[-4000:]
                         steps = text.splitlines() if mode == "SOP" else [text]
                         if len(steps) > 10:
                             raise ValueError()
@@ -543,7 +552,7 @@ def execute(r):
                         prompt = (
                             context
                             + "\n"
-                            + dump(history[::-1])[-4000:]
+                            + history_tail
                             + "\n"
                             + out[-4000:]
                             + "\n"
@@ -557,12 +566,17 @@ def execute(r):
                                 limits, step, skill, out, history, memory, matches, complex_task, metrics
                             )
                         trimmed = max(0, len(original.encode()) - len(prompt.encode()))
+                        simple_chat = (mode == "模型" and j["task"] == "chat" and not complex_task
+                                       and not linked and not j["skill"] and not j.get("remember"))
+                        cap = tg.economy.ceiling(limits, simple_chat)
+                        metrics["retrieval_skipped"] = int(skip_retrieval)
+                        metrics["growth"] = max(0,len(prompt.encode()) - len(original.encode()))
                         with span(k, layer):
                             choices = route(
                                 Task(
                                     "worker",
                                     j["task"],
-                                    len(prompt.encode()) + 2048,
+                                    len(prompt.encode()) + cap,
                                     j["complex"],
                                     True,
                                     1000,
@@ -573,65 +587,39 @@ def execute(r):
                             model = tg.choose(limits, choices, complex_task)
                         layer = "Model"
                         with span(k, layer):
-                            # Cache only context-independent, explicitly opted-in calls
-                            key = digest(
-                                dump(
-                                    [
-                                        model,
-                                        gateway["models"][model],
-                                        mode,
-                                        prompt,
-                                        rev,
-                                        gateway["url"],
-                                        *([limits.revision] if limits.revision else []),
-                                    ]
-                                )
-                            )
-                            with db() as c:
-                                hit = (
-                                    c.execute(
-                                        "select answer,tokens from cache where t=? and u=? and sid=? and hash=? and expires>?",
-                                        (t, u, s, key, time.time()),
-                                    ).fetchone()
-                                    if j["cache"]
-                                    else None
-                                )
-                            if hit:
-                                answer, n = hit
-                                saved += n
-                                meter.cached(model, n)
-                            else:
-                                if mode == "AgentScope":
-                                    with span(k, "Runtime.AgentScope"):
-                                        answer, n = meter.invoke(
-                                            gateway, model, prompt,
-                                            lambda *args: asyncio.run(scope_reply(*args)),
-                                            trimmed, scope=True, request_key=text, metrics=metrics,
-                                        )
+                            enabled = j["cache"] and limits.cache_seconds > 0
+                            personal = enabled and limits.personal_cache and simple_chat
+                            cache_sid = "" if personal else s
+                            key = None
+                            if enabled:
+                                key = digest(dump([
+                                    "v3", model, gateway["models"][model], mode, step, prompt, rev,
+                                    gateway["url"], limits.revision, cap, agent, j["task"],
+                                    j["complex"], j["skill"], bool(j.get("remember")),
+                                    linked["resource"] if linked else None,
+                                ]))
+                                metrics["eligible"] = 1
+                            with tg.economy.serialize((t, u, key) if personal else None):
+                                hit = meter.lookup(model, cache_sid, key, personal) if enabled else None
+                                if hit:
+                                    answer, n = hit
+                                    saved += n
                                 else:
-                                    answer, n = meter.invoke(
-                                        gateway, model, prompt, generate, trimmed,
-                                        request_key=step, metrics=metrics,
-                                    )
-                                used = (
-                                    used + n
-                                    if used is not None and type(n) == int
-                                    else None
-                                )
-                                if j["cache"] and type(n) == int:
-                                    with db() as c:
-                                        c.execute(
-                                            "insert or replace into cache values(?,?,?,?,?,?,?)",
-                                            (
-                                                t,
-                                                u,
-                                                s,
-                                                key,
-                                                answer,
-                                                n,
-                                                time.time() + 3600,
-                                            ),
+                                    if mode == "AgentScope":
+                                        with span(k, "Runtime.AgentScope"):
+                                            answer, n = meter.invoke(
+                                                gateway, model, prompt,
+                                                lambda *args: asyncio.run(scope_reply(*args)),
+                                                trimmed, scope=True, request_key=text, metrics=metrics,
+                                            )
+                                    else:
+                                        answer, n = meter.invoke(
+                                            gateway, model, prompt, generate, trimmed,
+                                            request_key=step, metrics=metrics, simple_chat=simple_chat,
                                         )
+                                    used = used + n if used is not None and type(n) == int else None
+                                    if enabled:
+                                        meter.store(cache_sid, key, answer, n)
                             out += answer + "\n"
                         layer = "Gateway"
             if j.get("remember") and mode in ("模型", "AgentScope") and out.strip():
@@ -650,6 +638,9 @@ def execute(r):
         status = "error"
         out = (out + "\nToken 治理 · " + str(e)).strip()
     except Exception as e:
+        # A failed invocation never returned its usage to the job accumulator.
+        if meter is not None and used is not None:
+            used = None if meter.failed_usage is None else used + meter.failed_usage
         status = "error"
         out = (
             out

@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import token_insights as insights
+import token_economy as economy
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Query
@@ -59,6 +60,10 @@ class Policy(Strict):
     rerank: bool = True
     dynamic: bool = True
     routing: bool = True
+    simple_output: int = Field(0,ge=0,le=2048)
+    personal_cache: bool = False
+    cache_seconds: int = Field(3600,ge=0,le=3600)
+    focus_excerpt: bool = False
     simple_window: int = Field(4096,ge=256,le=64000)
     daily: Quota = 100000000
     minute: Quota = 2000000
@@ -95,6 +100,7 @@ class Preview(Strict):
     task: Label
     model: Label
     input_budget: Quota
+    simple_chat: bool = False
     output_budget: int = Field(2048, ge=1, le=2048)
 
 
@@ -143,6 +149,7 @@ def init(c):
       passed INTEGER, PRIMARY KEY(tenant,event));
     CREATE INDEX IF NOT EXISTS tg_time ON tg_calls(tenant,at);
     CREATE INDEX IF NOT EXISTS tg_task ON tg_calls(tenant,user,task);
+    CREATE INDEX IF NOT EXISTS tg_task_lookup ON tg_calls(tenant,task,at);
     CREATE INDEX IF NOT EXISTS tg_baseline ON tg_calls(tenant,agent,model,at);
     CREATE INDEX IF NOT EXISTS tg_pending ON tg_calls(tenant,state,at);
     CREATE INDEX IF NOT EXISTS tg_lease ON tg_calls(at) WHERE state='pending';
@@ -150,6 +157,7 @@ def init(c):
     CREATE TABLE IF NOT EXISTS tg_meta(version INTEGER PRIMARY KEY);
     """)
     c.executescript(insights.DDL)
+    c.execute("CREATE INDEX IF NOT EXISTS tg_tool_lease ON tg_tools(at) WHERE state='pending'")
     # Import pre-upgrade completed jobs once. Never recreate per-call splits.
     if c.execute("INSERT OR IGNORE INTO tg_meta VALUES(1)").rowcount:
         c.execute("""INSERT INTO tg_calls(tenant,event,at,user,department,project,agent,
@@ -194,7 +202,7 @@ def optimize_prompt(p, step, skill, previous, history, memory, matches, complex_
     window = p.context if complex_task or not p.dynamic else min(p.context,p.simple_window)
     seen = {insights.norm(step)}
     keep = []
-    dedup = compressed = 0
+    dedup = compressed = shifted = 0
     for is_prior,item in ((False,skill),(True,previous[-4000:])):
         if not item:
             continue
@@ -229,7 +237,11 @@ def optimize_prompt(p, step, skill, previous, history, memory, matches, complex_
             continue
         prefix="参考资料 · "+item["name"]+"\n"
         size=left-1-len(prefix.encode())
-        text=body.encode()[:max(0,size)].decode("utf8","ignore")
+        if p.focus_excerpt:
+            text, moved = economy.excerpt(body,step,size)
+            shifted += int(moved)
+        else:
+            text=body.encode()[:max(0,size)].decode("utf8","ignore")
         if text.strip():
             piece=prefix+text
             references.append(piece)
@@ -252,7 +264,7 @@ def optimize_prompt(p, step, skill, previous, history, memory, matches, complex_
         room-=len(turn.encode())+1
     if metrics is not None:
         metrics.update(window=window,retained=len(turns),selected=len(references),dedup=dedup,
-            compressed=compressed,optimized=1,
+            compressed=compressed,optimized=1,shifted=shifted,
             reference_bytes=sum(len(x.encode()) for x in references),
             history_bytes=sum(len(x.encode()) for x in turns))
     return "\n".join([*references,*reversed(turns),prompt])
@@ -363,12 +375,24 @@ def counts(raw, n):
     out = number(raw.get("completion_tokens",raw.get("output_tokens")))
     total = number(n)
     if inp is not None and out is not None:
-        total = total if total is not None else inp + out
+        # Derive only an omitted total. Contradictory counters cannot safely
+        # release a reservation or serve as a cache saving.
+        if n is None:
+            total = number(inp + out)
         if inp + out != total:
-            inp, out = None, None
+            return (None,) * 5
+    if total is not None and any(x is not None and x > total for x in (inp, out)):
+        return (None,) * 5
+    if total is None:
+        # A lone side of an unpriced request must not make the measured
+        # breakdown larger than the sum of the settled calls.
+        return (None,) * 5
     detail = raw.get("prompt_tokens_details") or {}
     read = number(detail.get("cached_tokens",raw.get("cache_read_input_tokens"))) if isinstance(detail,dict) else None
     write = number(raw.get("cache_creation_input_tokens"))
+    if (read or 0) + (write or 0) > (inp if inp is not None else total - (out or 0)):
+        # Keep valid billing counters, omit an impossible cache subset.
+        read = write = None
     return inp,out,read,write,total
 
 
@@ -412,6 +436,8 @@ class Meter:
         self.db, self.tenant = db, tenant
         self.user, self.agent, self.task = user, agent, task
         self.last = None
+        self.failed_usage = 0
+        self.cacheable = False
         with db() as c:
             self.p = policy(c,tenant)
 
@@ -454,12 +480,45 @@ class Meter:
                 c.execute("UPDATE tg_tools SET state=?,response_bytes=?,latency=? WHERE tenant=? AND id=?",
                     (state,size,int(1000*(time.time()-start)),self.tenant,event))
 
-    def cached(self, model, saved):
+    def lookup(self, model, sid, key, personal):
+        # Check policy and account for a hit in the same transaction. An ordinary
+        # miss needs no write transaction and never reserves a second call.
+        args = self.tenant, self.user, sid, key
+        sql = """SELECT answer,tokens FROM cache WHERE t=? AND u=? AND sid=?
+                 AND hash=? AND expires>?"""
+        with self.db() as c:
+            if not c.execute(sql, (*args,time.time())).fetchone():
+                return None
         with self.db(True) as c:
-            insert(c,self.tenant,uuid.uuid4().hex,time.time(),self.labels(model),self.p,
-                   "local","cached",saved=saved,decision="cache",reason="")
+            p = policy(c,self.tenant)
+            if self.user in p.paused:
+                raise Blocked("成员已暂停")
+            if p.revision != self.p.revision:
+                raise Blocked("缓存策略已更新，请重新提交任务")
+            now = time.time()
+            hit = c.execute(sql, (*args,now)).fetchone()
+            if hit:
+                event = uuid.uuid4().hex
+                insert(c,self.tenant,event,now,self.labels(model),p,
+                       "local","cached",saved=hit[1],decision="cache",reason="")
+                insights.record(c,self.tenant,event,dict(eligible=1, personal_hit=int(personal)))
+            return hit
 
-    def invoke(self, gateway, model, prompt, send, trimmed=0, scope=False, request_key=None, can_cap=True, metrics=None):
+    def store(self, sid, key, answer, tokens):
+        if not self.cacheable or tokens is None:
+            return
+        # An administrator may have revoked reuse while the gateway was busy.
+        with self.db(True) as c:
+            p = policy(c, self.tenant)
+            if p.revision != self.p.revision or not p.cache_seconds:
+                return
+            c.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?,?,?)",
+                      (self.tenant, self.user, sid, key, answer, tokens,
+                       time.time() + p.cache_seconds))
+
+    def invoke(self, gateway, model, prompt, send, trimmed=0, scope=False,
+               request_key=None, can_cap=True, metrics=None, simple_chat=False):
+        self.cacheable = False
         event = uuid.uuid4().hex
         digest = fingerprint(model+"\0"+(request_key or prompt))
         size = estimate(prompt) + (256 if scope else 0)
@@ -467,21 +526,23 @@ class Meter:
             p = policy(c,self.tenant)
             labels = identity(p,self.user,self.agent,self.task,model)
             start = time.time()
-            cap = p.output if p.action != "observe" or p.optimize else 2048
+            cap = economy.ceiling(p,simple_chat)
+            short_cap = cap < economy.ceiling(p)
             decision,reason,cap = decide(c,self.tenant,start,labels,p,size,cap,digest)
             if decision == "degrade" and not can_cap:
                 decision, reason = "block", reason + " · HTTP 目标不支持缩减输出"
             prompt_keys = ("optimize","context","retrieval","top_k","simple","complex",
-                           "simple_window","dynamic","compress","rerank","routing","deduplicate")
+                           "simple_window","focus_excerpt","dynamic","compress","rerank","routing","deduplicate")
             changed = any(getattr(p,key)!=getattr(self.p,key) for key in prompt_keys)
-            if changed and (p.optimize or self.p.optimize) and decision != "block":
+            reroute = metrics is not None and economy.ceiling(p,simple_chat) > economy.ceiling(self.p,simple_chat)
+            if (reroute or (changed and (p.optimize or self.p.optimize))) and decision != "block":
                 # The prompt was constructed under a different retrieval policy.
                 decision, reason = "block", "上下文策略已更新，请重新提交任务"
             blocked = decision == "block"
             insert(c,self.tenant,event,start,labels,p,"local","blocked" if blocked else "pending",
                    decision=decision,reason=reason,reserved=0 if blocked else size+cap,
                    fingerprint=digest,trimmed=0 if blocked else trimmed)
-            details=dict(metrics or {},prompt=len(prompt.encode()))
+            details=dict(metrics or {},prompt=len(prompt.encode()),short_cap=int(short_cap))
             insights.record(c,self.tenant,event,details)
             if blocked and ("超额" in reason or "任务循环" in reason or "任务轮次" in reason):
                 hold(c,self.tenant,p,self.user,reason)
@@ -494,13 +555,23 @@ class Meter:
         raw = {}
         n = None
         failed = True
+        finish = None
         try:
             settings = dict(gateway, _usage=raw, _cap=cap, _enforce=p.action!="observe" or p.optimize)
             answer,n = send(settings,model,prompt)
+            if not isinstance(answer, str):
+                raise ValueError("invalid model content")
             failed = False
+            finish = settings.get("_finish_reason")
+            self.cacheable = (p.revision == self.p.revision and decision != "degrade"
+                              and (finish == "stop" or
+                                   (finish is None and not (simple_chat and p.personal_cache)))
+                              and bool(answer.strip()))
             return answer, counts(raw,raw.get("total_tokens",n))[-1]
         finally:
             inp,out,read,write,total = counts(raw,raw.get("total_tokens",n))
+            if failed:
+                self.failed_usage = total
             state = "error" if failed else "missing" if total is None else "ok"
             if total is not None:
                 sp.set_attribute("agentops.tokens",total)
@@ -509,6 +580,10 @@ class Meter:
             held = size + cap if state == "missing" else 0
             with self.db(True) as c:
                 reasons = [reason] if reason else []
+                if not failed and finish == "length":
+                    reasons.append("输出达到长度上限")
+                    c.execute("""UPDATE tg_details SET metrics=json_set(metrics,'$.truncated',1)
+                                 WHERE tenant=? AND event=?""",(self.tenant,event))
                 if held:
                     reasons.append("缺少用量，按预留占额")
                 if total is not None:
@@ -526,11 +601,50 @@ class Meter:
                       (int(passed),self.tenant,event))
 
 
-def dashboard(c, t, days, group):
-    now = time.time()
+def policy_audit(c,t):
+    audit = []
+    for row in c.execute("""SELECT revision,actor,at,body FROM tg_versions WHERE tenant=?
+                          ORDER BY revision DESC LIMIT 51""",(t,)):
+        audit.append(dict(row))
+    defaults = Policy().model_dump()
+    for i,row in enumerate(audit[:50]):
+        before = json.loads(audit[i+1]["body"]) if i+1<len(audit) else {}
+        row["changes"] = {k:v for k,v in json.loads(row["body"]).items()
+                          if k!="revision" and v!=before.get(k,defaults.get(k))}
+        del row["body"]
+    return audit[:50]
+
+
+def budget_snapshot(c,t,now,extended):
     day = midnight(now)
-    start = day - (days-1)*DAY
-    p = policy(c,t)
+    today = dict(c.execute("""SELECT coalesce(sum(total) FILTER(WHERE at>=?),0) tokens,
+        coalesce(sum(reserved) FILTER(WHERE state='pending' AND at>=?),0) pending,
+        coalesce(sum(reserved) FILTER(WHERE state='missing' AND at>=?),0) estimated
+        FROM tg_calls WHERE tenant=? AND at>=?""",
+        (day,now-MAX_HOLD,day,t,min(day,now-MAX_HOLD))).fetchone())
+    if extended:
+        today["lifetime"]=c.execute("""SELECT coalesce(sum(total+reserved),0) FROM tg_calls
+            WHERE tenant=? AND (state!='pending' OR at>=?)""",(t,now-MAX_HOLD)).fetchone()[0]
+        today["minute"]=c.execute("""SELECT coalesce(sum(total+reserved),0) FROM tg_calls
+            WHERE tenant=? AND at>=? AND (at>? OR state='pending')""",
+            (t,now-MAX_HOLD,now-60)).fetchone()[0]
+    today["forecast"] = round(today["tokens"] * DAY / max(1,now-day)) if now-day >= 3600 else None
+    return today
+
+
+def dashboard(c, t, days, group, view="full", task=""):
+    now = time.time()
+    start = midnight(now) - (days-1)*DAY
+    if view != "alerts":
+        p = policy(c,t)
+        if view == "audit":
+            return dict(now=now,policy=p,audit=policy_audit(c,t))
+        if view == "quota":
+            return dict(now=now,policy=p,today=budget_snapshot(c,t,now,True))
+        if view == "incidents":
+            return dict(now=now,policy=p,tool_events=insights.tool_events(c,t,start,task))
+        if view == "status":
+            return dict(now=now,policy=dict(action=p.action))
     where = """ FROM tg_calls g LEFT JOIN tariffs r ON r.t=g.tenant AND r.model=g.model
                 WHERE g.tenant=? AND g.at>=? """
     args = (t,start)
@@ -548,38 +662,44 @@ def dashboard(c, t, days, group):
          count(passed) judged, sum(passed) passed,
          sum(CASE WHEN state='ok' AND total>0 THEN passed END) valid_passed,
          sum(CASE WHEN passed IS NOT NULL AND state='ok' THEN total END) judged_tokens"""
+    tools = dict(c.execute("""SELECT count(*) FILTER(WHERE state='error') tool_errors,
+        count(*) FILTER(WHERE state='blocked') tool_blocked
+        FROM tg_tools WHERE tenant=? AND at>=?""",args).fetchone())
+    if view == "alerts":
+        total = dict(c.execute("""SELECT count(*) FILTER(WHERE state='blocked') blocked,
+            count(*) FILTER(WHERE state='missing') missing,
+            count(*) FILTER(WHERE reason!='' OR state IN ('missing','error','expired')) alerts
+            FROM tg_calls WHERE tenant=? AND at>=?""",args).fetchone())
+        return dict(now=now,total={**total,**tools})
     total = dict(c.execute("SELECT "+sums+where,args).fetchone())
-    total["tool_errors"]=c.execute("SELECT count(*) FROM tg_tools WHERE tenant=? AND at>=? AND state='error'",args).fetchone()[0]
-    total["tool_blocked"]=c.execute("SELECT count(*) FROM tg_tools WHERE tenant=? AND at>=? AND state='blocked'",args).fetchone()[0]
-    today = dict(c.execute("""SELECT coalesce(sum(total),0) tokens,
-        coalesce(sum(CASE WHEN state='pending' AND at>=? THEN reserved ELSE 0 END),0) pending,
-        coalesce(sum(CASE WHEN state='missing' THEN reserved ELSE 0 END),0) estimated
-        FROM tg_calls WHERE tenant=? AND (at>=? OR state='pending')""",
-        (now-MAX_HOLD,t,day)).fetchone())
-    today["lifetime"]=c.execute("""SELECT coalesce(sum(total+reserved),0) FROM tg_calls
-        WHERE tenant=? AND (state!='pending' OR at>=?)""",(t,now-MAX_HOLD)).fetchone()[0]
-    today["minute"]=c.execute("""SELECT coalesce(sum(total+reserved),0) FROM tg_calls
-        WHERE tenant=? AND (at>? OR (state='pending' AND at>=?))""",(t,now-60,now-MAX_HOLD)).fetchone()[0]
-    today["forecast"] = round(today["tokens"] * DAY / max(1,now-day)) if now-day >= 3600 else None
+    total.update(tools)
+    today = budget_snapshot(c,t,now,view=="full")
     period = 3600 if days == 1 else DAY
+    chart_fields, chart_from, rank_fields = sums, where, sums
+    if view == "monitor":
+        chart_fields = "sum(total) tokens,sum(input) input,sum(output) output"
+        chart_from = " FROM tg_calls WHERE tenant=? AND at>=? "
+        rank_fields = """sum(total) tokens,round(sum(g.total*r.rate)/1000000.0,6) cost,
+            count(*) FILTER(WHERE state IN ('ok','missing','error')) calls,
+            count(*) FILTER(WHERE state='blocked') blocked"""
     series = [dict(r) for r in c.execute(
-        f"SELECT cast((at-{start})/{period} as int) bucket, "+sums+where+" GROUP BY bucket",args)]
+        f"SELECT cast((at-{start})/{period} as int) bucket, "+chart_fields+chart_from+" GROUP BY bucket",args)]
     # Only allow enumerated SQL identifiers.
     key = {"agent":"agent","model":"model","user":"user","department":"department",
            "project":"project","task":"task"}[group]
     rank = [dict(r) for r in c.execute(
-        "SELECT g."+key+" name,"+sums+where+" GROUP BY g."+key+" ORDER BY tokens DESC,name LIMIT 20",args)]
-    audit = []
-    for row in c.execute("""SELECT revision,actor,at,body FROM tg_versions WHERE tenant=?
-                          ORDER BY revision DESC LIMIT 51""",(t,)):
-        audit.append(dict(row))
-    for i,row in enumerate(audit[:50]):
-        before = json.loads(audit[i+1]["body"]) if i+1<len(audit) else Policy().model_dump()
-        row["changes"] = {k:v for k,v in json.loads(row["body"]).items()
-                          if k!="revision" and v!=before.get(k)}
-        del row["body"]
+        "SELECT g."+key+" name,"+rank_fields+where+" GROUP BY g."+key+" ORDER BY tokens DESC,name LIMIT 20",args)]
+    if view == "monitor":
+        # No bindings, suspension list or audit bodies in the 30-second poll.
+        keys = {"action","daily","warning","revision",*DIMENSIONS,"task"}
+        visible = p.model_dump(include=keys)
+        # The strict policy writer must reject a read-only projection. Otherwise
+        # omitted limits, suspensions and bindings silently revert to defaults.
+        visible["partial"] = True
+        visible["rules"] = [r.model_dump() for r in p.rules if r.scope == group and r.enabled]
+        return dict(total=total,today=today,policy=visible,series=series,ranking=rank,now=now)
     return dict(total=total,today=today,policy=p,series=series,ranking=rank,
-                audit=audit[:50],now=now)
+                audit=policy_audit(c,t),now=now)
 
 
 def mount(app, db, auth, log, profiles):
@@ -591,16 +711,30 @@ def mount(app, db, auth, log, profiles):
     @app.get("/api/governance/overview")
     def overview(days:int=Query(7,ge=1,le=31),
                  group:Literal["agent","model","user","department","project","task"]="agent",
-                 a=Depends(admin)):
+                 view:Literal["full","monitor","quota","audit","incidents","alerts","status"]="full",
+                 task:str=Query("",max_length=120),a=Depends(admin)):
         with db() as c:
             c.execute("BEGIN")
-            return dashboard(c,a[0],days,group)
+            return dashboard(c,a[0],days,group,view,task)
+
+    @app.get("/api/governance/economy")
+    def economy_stats(days:int=Query(7,ge=1,le=31),a=Depends(admin)):
+        with db() as c:
+            c.execute("BEGIN")
+            now = time.time()
+            stats = economy.summary(c,a[0],midnight(now)-(days-1)*DAY)
+            return dict(now=now,policy=policy(c,a[0]),stats=stats)
 
     @app.get("/api/governance/analysis")
-    def analysis(days:int=Query(7,ge=1,le=31),task:str=Query("",max_length=120),a=Depends(admin)):
+    def analysis(days:int=Query(7,ge=1,le=31),task:str=Query("",max_length=120),
+                 panel:bool=False,a=Depends(admin)):
         with db() as c:
             c.execute("BEGIN")
-            return insights.analysis(c,a[0],midnight(time.time())-(days-1)*DAY,task)
+            now = time.time()
+            data = insights.analysis(c,a[0],midnight(now)-(days-1)*DAY,task,panel)
+            if panel:
+                data.update(now=now,policy=dict(action=policy(c,a[0]).action))
+            return data
 
     @app.get("/api/governance/trends")
     def trends(a=Depends(admin)):
@@ -615,10 +749,19 @@ def mount(app, db, auth, log, profiles):
 
     @app.get("/api/governance/events")
     def events(days:int=Query(7,ge=1,le=31), alerts:bool=False,
-               offset:int=Query(0,ge=0),task:str=Query("",max_length=120),a=Depends(admin)):
+               offset:int=Query(0,ge=0),task:str=Query("",max_length=120),
+               issue:Literal["","missing","failed","truncated"]="",a=Depends(admin)):
         now = time.time()
         where = "tenant=? AND at>=?"
         args = [a[0],midnight(now)-(days-1)*DAY]
+        if issue:
+            where += " AND source='local' AND " + {
+                "missing": "state='missing'",
+                "failed": "state IN ('error','expired')",
+                "truncated": """state IN ('ok','missing') AND EXISTS (
+                    SELECT 1 FROM tg_details d WHERE d.tenant=g.tenant AND d.event=g.event
+                    AND json_extract(d.metrics,'$.truncated')=1)"""
+            }[issue]
         if alerts:
             where += " AND (reason!='' OR state IN ('missing','error','expired'))"
         if task:
@@ -641,6 +784,11 @@ def mount(app, db, auth, log, profiles):
             previous = policy(c,t)
             if previous.revision != p.revision:
                 raise HTTPException(409,"策略已由其他管理员更新，请刷新后重试")
+            # An older console may submit the complete pre-economy schema.
+            # Omission must not reactivate a disabled cache or lift an output cap.
+            for key in ("simple_output","personal_cache","cache_seconds","focus_excerpt"):
+                if key not in p.model_fields_set:
+                    setattr(p,key,getattr(previous,key))
             for name in (p.simple,p.complex):
                 if name and name not in models:
                     raise HTTPException(422,"模型别名未配置")
@@ -654,7 +802,7 @@ def mount(app, db, auth, log, profiles):
             c.execute("BEGIN")
             p = policy(c,a[0])
             labels = identity(p,e.user,e.agent,e.task,e.model)
-            cap = min(p.output,e.output_budget) if p.action!="observe" or p.optimize else e.output_budget
+            cap = min(economy.ceiling(p,e.simple_chat),e.output_budget)
             decision, reason, cap = decide(c,a[0],time.time(),labels,p,e.input_budget,cap,None)
             return dict(decision=decision,reason=reason,allowed=decision!="block",
                         output_budget=0 if decision=="block" else cap,revision=p.revision)

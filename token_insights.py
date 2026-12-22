@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS tg_tools(
  digest TEXT,state TEXT,reason TEXT,request_bytes INTEGER,response_bytes INTEGER,
  latency INTEGER,revision INTEGER, PRIMARY KEY(tenant,id));
 CREATE INDEX IF NOT EXISTS tg_tool_time ON tg_tools(tenant,at);
+CREATE INDEX IF NOT EXISTS tg_tool_lookup ON tg_tools(tenant,task,at);
 CREATE INDEX IF NOT EXISTS tg_tool_dup ON tg_tools(tenant,user,name,digest,at);
 """
 
@@ -113,15 +114,29 @@ def turns(c,t,start,session,offset):
         ORDER BY at DESC,user,sid,turn,origin LIMIT 51 OFFSET ?""",(t,start,session,session,offset))]
 
 
-def analysis(c,t,start,task):
-    args=(t,start,task,task)
-    base=""" FROM tg_calls g LEFT JOIN tg_details d ON g.tenant=d.tenant AND g.event=d.event
-        LEFT JOIN tariffs r ON g.tenant=r.t AND g.model=r.model
-        WHERE g.tenant=? AND g.at>=? AND (?='' OR g.task=?)"""
-    def query(sql,tail=''):
-        return [dict(x) for x in c.execute(sql+base+tail,args)]
+def tool_events(c,t,start,task):
+    sql = """SELECT at,user,task,name,state,reason,latency,revision FROM tg_tools
+        WHERE tenant=? AND at>=? AND (reason!='' OR state='error')"""
+    args = (t,start)
+    if task:
+        sql += " AND task=?"
+        args += (task,)
+    return [dict(r) for r in c.execute(sql+" ORDER BY at DESC,rowid DESC LIMIT 50",args)]
+
+
+def analysis(c,t,start,task,panel=False):
+    args = (t,start,task) if task else (t,start)
+    task_filter = " AND task=?" if task else ""
+    details = " LEFT JOIN tg_details d ON g.tenant=d.tenant AND g.event=d.event"
+    base = """ LEFT JOIN tariffs r ON g.tenant=r.t AND g.model=r.model
+        WHERE g.tenant=? AND g.at>=?""" + task_filter
+    def query(sql,tail='',with_details=True):
+        join = details if with_details else ""
+        return [dict(x) for x in c.execute(sql+" FROM tg_calls g"+join+base+tail,args)]
     fields=['prompt','instruction','redundant','candidates','turns','retained','selected',
             'compressed','dedup','reference_bytes','history_bytes','window','optimized']
+    if panel:
+        fields = ["prompt","redundant"]
     metrics=','.join(f"sum(json_extract(metrics,'$.{k}')) FILTER(WHERE g.state!='blocked') AS [{k}]" for k in fields)
     sums="""sum(g.total) tokens,sum(g.input) input,sum(g.output) output,
         round(sum(g.total*r.rate)/1000000.0,6) cost,
@@ -129,22 +144,33 @@ def analysis(c,t,start,task):
         sum(g.trimmed) trimmed,count(*) FILTER(WHERE g.state='blocked') blocked"""
     result=query("SELECT "+sums+","+metrics+",count(*) records")[0]
     result['repeated']=c.execute("""SELECT coalesce(sum(n-1),0) FROM (
-        SELECT count(*) n FROM tg_calls WHERE tenant=? AND at>=? AND (?='' OR task=?)
+        SELECT count(*) n FROM tg_calls WHERE tenant=? AND at>=?""" + task_filter + """
           AND source='local' AND fingerprint IS NOT NULL AND state NOT IN ('blocked','cached')
           GROUP BY user,agent,fingerprint)""",args).fetchone()[0]
-    result['tasks']=query("SELECT g.task,g.user,g.agent,"+sums+", "+metrics,
-        " GROUP BY g.task,g.user,g.agent ORDER BY tokens DESC,g.task LIMIT 25")
-    result['models']=query("SELECT g.model,"+sums," GROUP BY g.model ORDER BY tokens DESC LIMIT 20")
-    result['agents']=query("SELECT g.agent,"+sums," GROUP BY g.agent ORDER BY tokens DESC LIMIT 20")
+    order = " GROUP BY g.task,g.user,g.agent ORDER BY tokens DESC,g.task,g.user,g.agent LIMIT 25"
+    if panel and not task:
+        # Rank first. Parse details only for the displayed groups, keeping the
+        # same tenant, time window, member and agent even for shared task IDs.
+        top = "SELECT g.task,g.user,g.agent,"+sums+" FROM tg_calls g"+base+order
+        result["tasks"] = [dict(r) for r in c.execute(
+            "WITH top AS ("+top+") SELECT top.*,"+metrics+"""
+            FROM top JOIN tg_calls g ON g.tenant=? AND g.task=top.task AND g.at>=?
+              AND g.user=top.user AND g.agent=top.agent
+            """+details+"""
+            GROUP BY top.task,top.user,top.agent
+            ORDER BY top.tokens DESC,top.task,top.user,top.agent""", (*args,t,start))]
+    else:
+        result["tasks"]=query("SELECT g.task,g.user,g.agent,"+sums+", "+metrics,order)
+    result['models']=query("SELECT g.model,"+sums," GROUP BY g.model ORDER BY tokens DESC LIMIT 20",with_details=False)
+    result['agents']=query("SELECT g.agent,"+sums," GROUP BY g.agent ORDER BY tokens DESC LIMIT 20",with_details=False)
     result['reported']=query("SELECT d.tool,"+sums,
-        " AND d.tool IS NOT NULL GROUP BY d.tool ORDER BY tokens DESC LIMIT 50")
+        " AND g.source='external' AND d.tool IS NOT NULL GROUP BY d.tool ORDER BY tokens DESC LIMIT 50")
     result['tools']=[dict(r) for r in c.execute("""SELECT kind,name,count(*) requests,
         count(*) FILTER(WHERE state='blocked') blocked,
         count(*) FILTER(WHERE state='error') errors,
         sum(latency) latency,sum(request_bytes) request_bytes,sum(response_bytes) response_bytes
-        FROM tg_tools WHERE tenant=? AND at>=? AND (?='' OR task=?)
+        FROM tg_tools WHERE tenant=? AND at>=?""" + task_filter + """
         GROUP BY kind,name ORDER BY requests DESC LIMIT 50""",args)]
-    result['tool_events']=[dict(r) for r in c.execute("""SELECT at,user,task,name,state,reason,latency,revision
-        FROM tg_tools WHERE tenant=? AND at>=? AND (?='' OR task=?) AND (reason!='' OR state='error')
-        ORDER BY at DESC LIMIT 50""",args)]
+    if not panel:
+        result['tool_events'] = tool_events(c,t,start,task)
     return result

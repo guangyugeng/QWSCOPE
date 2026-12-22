@@ -55,11 +55,14 @@ def generate(cfg, alias, prompt):
             max_tokens=cfg.get("_cap", 2048),
         ),
     )
-    if "_usage" in cfg and isinstance(result.get("usage"), dict):
-        cfg["_usage"].update(result["usage"])
-    return result["choices"][0]["message"]["content"], (result.get("usage") or {}).get(
-        "total_tokens"
-    )
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    if "_usage" in cfg:
+        cfg["_usage"].update(usage)
+    choice = result["choices"][0]
+    cfg["_finish_reason"] = choice.get("finish_reason")
+    return choice["message"]["content"], usage.get("total_tokens")
 
 
 def commands(lang, code, packages, source):

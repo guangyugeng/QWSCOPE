@@ -79,3 +79,18 @@
 #tg .tg-head h2 {font-size:17px}
 #tg .tg-tabs {scrollbar-width:thin}
 @media(max-width:1020px){#tg .tg-pair{grid-template-columns:1fr}#tg .tg-tabs{gap:15px}}
+#tg .tg-issues {display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#tg .tg-issues button {background:#f1f5ff;border-radius:7px;padding:7px 10px;color:#194fb6}
+#tg .tg-tabs {position:relative}
+#tg .tg-head input,#tg .tg-head select,#tg .tg-switches label {max-width:100%;min-width:0}
+#tg .tg-save small,#tg .tg-row b,#tg section p {overflow-wrap:anywhere}
+#tg [inert] {opacity:.7}
+@media(max-width:620px){
+  #tg .tg-tabs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px}
+  #tg .tg-tabs button {padding:9px 0}
+  #tg .tg-tabs .chosen {background:#f0f5ff;border-radius:7px 7px 0 0}
+  #tg .tg-save {padding:10px 0;gap:8px}
+  #tg .tg-save small {order:-1;width:100%}
+  #tg .tg-save button {padding:8px;font-size:13px}
+  #tg .tg-head .tg-key {white-space:normal}
+}
