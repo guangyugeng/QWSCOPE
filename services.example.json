@@ -1,0 +1,50 @@
+{
+  "demo": {
+    "gateway": {
+      "url": "https://llm.corp.internal/v1",
+      "ca": "certs/intranet.pem",
+      "tokenEnv": "MODEL_TOKEN",
+      "models": {
+        "Qwen-Fast-local": "replace-with-chat-model",
+        "Qwen-Coder-local": "replace-with-code-model",
+        "Qwen-Reason-local": "replace-with-reasoning-model"
+      }
+    },
+    "sandbox": {
+      "domain": "sandbox.corp.internal:443",
+      "ca": "certs/intranet.pem",
+      "tokenEnv": "SANDBOX_TOKEN",
+      "PyPI": [
+        "https://packages.corp.internal/pypi/simple/"
+      ],
+      "npm": [
+        "https://packages.corp.internal/npm/"
+      ],
+      "Maven": [
+        "https://packages.corp.internal/maven/"
+      ],
+      "OCI": [
+        "registry.corp.internal/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ]
+    },
+    "MCP": {
+      "url": "https://tools.corp.internal/mcp",
+      "ca": "certs/intranet.pem",
+      "tokenEnv": "TOOLS_TOKEN",
+      "allowed": [
+        "catalog_lookup"
+      ]
+    },
+    "RSI": {
+      "url": "https://agentloop.corp.internal",
+      "region": "replace-region",
+      "workspace": "demo",
+      "task": "replace-with-rsi-task",
+      "idEnv": "AGENTLOOP_ACCESS_ID",
+      "secretEnv": "AGENTLOOP_ACCESS_SECRET",
+      "privateVerified": false,
+      "requireSandbox": true,
+      "ca": "certs/intranet.pem"
+    }
+  }
+}

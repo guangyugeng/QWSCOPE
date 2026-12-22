@@ -62,3 +62,9 @@ uploads/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Offline wheel archives
+wheels/
+*.whl
+*.whl.part*
+*.db-*

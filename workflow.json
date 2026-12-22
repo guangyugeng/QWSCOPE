@@ -1,0 +1,1 @@
+{"team_id":"ops-team","project_id":"demo-01","status":"active","nodes":[{"name":"整理需求","id":"t1","assignee":"ops-lead","status":"completed"},{"name":"提交产物","id":"t2","assignee":"ops-exec","status":"inProgress"},{"name":"验收","id":"t3","assignee":"ops-review","status":"pending"}],"edges":[{"source":"t1","target":"t2"},{"source":"t2","target":"t3"}],"next":["t3"]}
