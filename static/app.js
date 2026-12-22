@@ -247,10 +247,11 @@ async function go(s) {
       "% 时入队。</p>" +
       goBtn("首页") +
       table(
-        "类型 内容 最近调度 操作",
+        "类型 内容 状态 最近入队日 操作",
         d.timers.map((x) => [
           esc(JSON.parse(x.body).kind),
           esc(JSON.parse(x.body).text.slice(0, 60)),
+          !x.enabled ? "已暂停" : esc(x.problem || "已启用"),
           esc(x.last || "等待"),
           btn("取消", "removeItem('timers','" + x.id + "')"),
         ]),
@@ -262,11 +263,13 @@ async function go(s) {
        '<div class=box><h2>优化方式</h2><div class=row><select id=kind onchange="modeHelp()"><option value="本地迭代">内网本地迭代 · OpenJudge</option><option value="RSI" '+(p.rsi&&d.verified?'':'disabled')+'>AgentLoop 官方 SDK · 预运行</option></select><label id=roundLabel>轮数 <select id=rounds>'+options(['1','2','3'],'2')+'</select></label>'+goBtn('沙箱制品源')+'</div><p>AgentLoop 控制面 '+(p.rsi&&d.verified?'已启用，实际状态以查询为准':'未启用，需核验内网控制面并开启策略')+'</p><p id=modeInfo>本地模式用前半样例训练，剩余样例只作最终验证。候选须经人工评审，不自动发布。</p></div>')+
        '<textarea id=text placeholder="实际输出或待优化指令"></textarea><textarea id=expected placeholder="参考答案或 JSON 样例"></textarea><p id=hint>批量与优化示例　<code>[{"input":"一加一","expected":"2"},{"input":"二加二","expected":"4"}]</code></p><div class=row>'+
        btn("立即执行","run()","primary")+btn("低峰执行","run(true)")+'</div><h2>近期任务</h2>'+jobs(d.jobs.filter(x=>(judge?['OpenJudge','批量评测','评测','提示词优化']:['本地迭代','RSI']).includes(x.kind)).slice(0,8))
-  } else if (["沙箱制品源", "SOP 与夜间调度"].includes(s)) {
+  } else if (s === "SOP 与夜间调度" && admin) {
+    return automation.render();
+  } else if (s === "沙箱制品源") {
     body =
       "<div class=box><h2>会话策略 v" +
       d.rev +
-      "</h2><p>由部署配置提供租户可选源。保存后新建会话生效，调度设置即时生效。</p>" +
+      "</h2><p>由部署配置提供租户可选源。保存后新建会话生效。</p>" +
       Object.entries(d.options)
         .map(
           ([k, v]) =>
@@ -279,20 +282,6 @@ async function go(s) {
             "</select> " +
             (!v.length ? "未登记" : "") +
             "</label>",
-        )
-        .join("") +
-      ["start", "end", "load", "limit"]
-        .map(
-          (k, i) =>
-            "<label>" +
-            ["低峰起点（时）", "结束（时）", "负载上限（%）", "租户并发上限"][
-              i
-            ] +
-            "　<input type=number id=" +
-            k +
-            " value=" +
-            p[k] +
-            "></label>",
         )
         .join("") +
       "<label><input id=rsi type=checkbox " +
@@ -400,6 +389,17 @@ function jobs(rows) {
     ]),
   );
 }
+function sopProgress(job, detail) {
+  if (job.kind !== "SOP") return "";
+  const steps = job.text.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).filter(x=>x.trim());
+  const calls = detail.trace.filter(span=>span.layer === "Model");
+  return "<h3>SOP 步骤</h3>" + table("序号 指令 模型调用 耗时", steps.map((step, i) => {
+    const call = calls[i];
+    const status = call ? (call.status === "ok" ? "完成" : "失败") :
+      (i === calls.length && detail.status === "running" ? "处理中" : "未执行");
+    return [i+1, esc(step), status, call ? call.ms.toFixed(2)+" ms" : "—"];
+  }));
+}
 async function detail(id) {
   active = id;
   let x = await api("job/" + id);
@@ -419,6 +419,7 @@ async function detail(id) {
       "</pre>" +
       (j.kind==="RSI"&&x.status==="done"&&admin?'<p>本地提交完成，远端结果请查询</p>'+btn('查询 AgentLoop 进度','checkRemote()','blue')+'<pre id=remote></pre>':'')+
       (admin&&['本地迭代','提示词优化'].includes(j.kind)&&x.status==='done'&&x.reviews.at(-1)?.verdict==='通过'&&JSON.parse(x.output).improved?btn('保存候选为新智能体','adopt()','primary'):'')+
+      sopProgress(j, x) +
       cards({ Token: x.used ?? "未知", 节省: x.saved }) +
       table(
         "环节 耗时 状态 Span 父级",
@@ -428,7 +429,7 @@ async function detail(id) {
           "<span class=" + y.status + ">" + esc(y.note || y.status) + "</span>",esc(y.span_id||"—"),esc(y.parent_id||"—"),
         ]),
       ) +
-      (x.status === "queued"
+      (x.status === "queued" && x.u === data.u
         ? btn("取消任务", "cancelJob('" + id + "')")
         : "") +
       (x.reviews || [])
@@ -528,7 +529,6 @@ async function run(nightly = false, kind = val("kind")) {
 }
 async function savePolicy() {
   let b = { rev: data.rev, rsi: $("#rsi").checked };
-  for (let k of ["start", "end", "load", "limit"]) b[k] = Number(val(k));
   for (let k of Object.keys(data.options)) b[k] = val(k);
   await api("config", b);
   await go(page);

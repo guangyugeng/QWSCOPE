@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from adapters import scope_reply, mcp_call
 from offline import check_sources
 from offline import enforce
-from night import day_key
+import automation
 from integrations import recall, grade, remote_run
 import tracing, console_ops, sys
 from router import Task, route
@@ -57,6 +57,7 @@ def init():
         """)
 
         c.executescript(console_ops.DDL)
+        automation.init(c)
         columns = {x[1] for x in c.execute("pragma table_info(spans)")}
         for col in ["trace_id", "span_id", "parent_id"]:
             if col not in columns:
@@ -131,6 +132,8 @@ class Job(BaseModel):
 
 
 def submit(c, t, u, j):
+    if j.kind == "SOP":
+        j.text = automation.normalize(j.text)
     admin = c.execute("select admin from members where t=? and u=?", (t, u)).fetchone()
     require(admin and (admin[0] or j.kind not in ("RSI", "本地迭代")))
     require(
@@ -509,9 +512,7 @@ def execute(r):
                                     (s,),
                                 )
                             ]
-                        steps = text.splitlines() if mode == "SOP" else [text]
-                        if len(steps) > 10:
-                            raise ValueError()
+                        steps = automation.normalize(text).splitlines() if mode == "SOP" else [text]
                     for step in steps:
                         prompt = (
                             context
@@ -639,22 +640,14 @@ def execute(r):
 def tick(now=None, pressure=None):
     now = now or datetime.now(timezone.utc)
     if pressure is None:
-        pressure = os.getloadavg()[0] * 100 / max(os.cpu_count() or 1, 1)
+        pressure = automation.pressure()
     with db(True) as c:
         c.execute(
             "update jobs set status='unknown',output='执行超时或中断，请核对外部状态' where status='running' and updated<?",
             (time.time() - 1800,),
         )
         c.execute("delete from cache where expires<?", (time.time(),))
-        for r in c.execute("select * from timers"):
-            p = cfg(c, r["t"])[1]
-            day = day_key(now, p["start"], p["end"])
-            if day and pressure < p["load"] and r["last"] != day:
-                try:
-                    submit(c, r["t"], r["u"], Job.model_validate_json(r["body"]))
-                except HTTPException:
-                    continue
-                c.execute("update timers set last=? where id=?", (day, r["id"]))
+        automation.schedule(sys.modules[__name__], c, now, pressure)
         for r in c.execute("""select * from jobs a where status='queued' and not exists
         (select 1 from jobs b where b.sid=a.sid and b.status='running') order by created"""):
             p = cfg(c, r["t"])[1]
@@ -849,12 +842,15 @@ def run(j: Job, a=Depends(auth)):
                     "select 1 from sessions where id=? and t=? and u=?", (j.sid, t, u)
                 ).fetchone()
             )
+            if j.kind == "SOP":
+                j.text = automation.normalize(j.text)
+            key = uid()
             c.execute(
-                "insert into timers values(?,?,?,?,?,?)",
-                (uid(), t, u, j.sid, dump(j.model_dump()), ""),
+                "insert into timers(id,t,u,sid,body,last) values(?,?,?,?,?,?)",
+                (key, t, u, j.sid, dump(j.model_dump()), ""),
             )
-            log(c, t, u, "创建夜间任务")
-            return {}
+            log(c, t, u, "创建夜间任务 " + key)
+            return dict(id=key)
         return dict(id=submit(c, t, u, j))
 
 
@@ -881,7 +877,8 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
             )
             c.execute(
                 "insert into docs values(?,?,?,?,?,?)",
-                (k, t, u, b["kind"], name, b["body"]),
+                (k, t, u, b["kind"], name,
+                 automation.normalize(b["body"]) if b["kind"] == "SOP" else b["body"]),
             )
         elif kind in ["docs", "timers"]:
             c.execute(
@@ -960,18 +957,8 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
                 check_sources(catalog.get("sandbox", {}), p)
             except (OSError, ValueError, TypeError):
                 raise HTTPException(400, "制品源不可解析或不属于内网")
-            for key, maxval in [
-                ("start", 23),
-                ("end", 23),
-                ("load", 100),
-                ("limit", 30),
-            ]:
-                require(
-                    type(b.get(key)) == int
-                    and (0 if key in ["start", "end"] else 1) <= b[key] <= maxval
-                )
-                p[key] = b[key]
-            require(p["start"] != p["end"])
+            if any(k in b for k in ("start", "end", "load", "limit")):
+                p.update(automation.validate_policy(b))
             p["rsi"] = b.get("rsi") is True
             if p["rsi"]:
                 require(
@@ -1023,6 +1010,7 @@ async def local_only(req, call_next):
 
 
 console_ops.register(sys.modules[__name__])
+automation.register(sys.modules[__name__])
 app.mount("/", StaticFiles(directory="static"))
 if __name__ == "__main__":
     import sys, uvicorn

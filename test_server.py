@@ -506,3 +506,139 @@ class API(unittest.TestCase):
             self.post("review", dict(id=k, verdict="通过"))
             self.post("candidate", dict(id=k))
             self.assertEqual(self.get("state")["docs"][0]["body"], "candidate")
+
+    def test_admin_sop_scope_and_validation(self):
+        self.get("automation/state", 1, 403)
+        args = dict(name="日报", body="检查\n\n 汇总 ")
+        self.post("automation/save", args, 1, 403)
+        for body in (" ", "x\n" * 11, "x" * 12001):
+            self.post("automation/save", dict(args, body=body), status=422)
+        ref = self.post("automation/save", args)
+        self.assertEqual(self.get("automation/state", 2)["versions"], [])
+        self.assertEqual(self.get("automation/state")["versions"][0]["body"], "检查\n汇总")
+        self.post("automation/publish", ref, 2, 403)
+        self.post("automation/plan", ref, status=409)
+        self.post("automation/run", ref, status=409)
+        self.post("automation/publish", ref)
+        self.post("automation/plan", dict(ref, sid=self.sid), status=403)
+        self.post("automation/run", dict(ref, sid=self.sid), status=403)
+        sid = self.post("session", {})["id"]
+        key = self.post("automation/run", dict(ref, sid=sid))["id"]
+        with patch("server.generate", side_effect=[("结果一", 7), ("结果二", 9)]) as model:
+            self.assertTrue(s.work())
+            self.assertIn("结果一", model.call_args_list[1].args[2])
+        job = self.get("job/" + key)
+        self.assertEqual(job["used"], 16)
+        self.assertIn("结果二", job["output"])
+        self.assertEqual(self.get("automation/state")["runs"][0]["job"], key)
+        self.assertEqual(self.get("automation/state", 2)["runs"], [])
+
+    def test_automation_pinned_schedule(self):
+        from concurrent.futures import ThreadPoolExecutor
+        now = datetime.datetime.fromisoformat("2026-12-22T22:00:00+08:00")
+        sid = self.post("session", {})["id"]
+        ref = self.post("automation/save", dict(name="测试", body="旧内容"))
+        self.post("automation/publish", ref)
+        plan = self.post("automation/plan", dict(ref, sid=sid))
+        self.post("automation/plan", dict(ref, sid=sid), status=409)
+        self.post("automation/pause", plan, 2, 403)
+        self.post("automation/pause", plan, 1, 403)
+        self.post("automation/pause", plan)
+        self.assertIsNone(s.tick(now, 0))
+        self.post("automation/resume", plan)
+        change = dict(ref, name="测试", body="新内容")
+        v2 = self.post("automation/save", change)
+        self.post("automation/save", change, status=409)
+        self.post("automation/publish", v2)
+        self.assertIsNone(s.tick(now, 70))
+        with ThreadPoolExecutor(3) as workers:
+            rows = [x for x in workers.map(lambda _: s.tick(now, 15), range(3)) if x]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]["body"])["text"], "旧内容")
+        with patch("server.generate", return_value=("ok", 2)):
+            s.execute(rows[0])
+        s.init()
+        self.assertIsNone(s.tick(now + datetime.timedelta(hours=3), 0))
+        self.assertIsNone(s.tick(now + datetime.timedelta(hours=8), 0))
+        info = self.get("automation/state")
+        self.assertEqual(len(info["runs"]), 1)
+        self.assertEqual(info["runs"][0]["day"], "2026-12-22")
+        self.post("automation/disable", ref)
+        self.post("automation/resume", plan, status=409)
+        self.post("automation/trigger", plan, status=409)
+        self.assertIsNone(s.tick(now + datetime.timedelta(days=1), 0))
+        self.post("automation/publish", ref)
+        self.assertFalse(self.get("automation/state")["plans"][0]["enabled"])
+        self.post("automation/resume", plan)
+        self.assertTrue(s.tick(now + datetime.timedelta(days=1), 0))
+        self.post("automation/cancel", plan)
+        info = self.get("automation/state")
+        self.assertFalse(info["plans"])
+        self.assertEqual(len(info["runs"]), 2)
+
+    def test_member_timer_controls(self):
+        plan = self.post("jobs", dict(sid=self.sid, kind="评测", text="私有输入",
+                                     expected="私有输入", nightly=True), 1)
+        self.assertNotIn("私有输入", str(self.get("automation/state")))
+        self.post("automation/trigger", plan, status=403)
+        self.post("automation/pause", plan)
+        self.assertFalse(self.get("state", 1)["timers"][0]["enabled"])
+        self.post("automation/resume", plan)
+        now = datetime.datetime.fromisoformat("2026-12-23T01:00:00+08:00")
+        with patch("server.submit", side_effect=s.HTTPException(429, "队列已满")):
+            self.assertIsNone(s.tick(now, 0))
+        self.assertEqual(self.get("automation/state")["plans"][0]["problem"], "队列已满")
+        s.execute(s.tick(now, 0))
+        info = self.get("automation/state")
+        self.assertIsNone(info["plans"][0]["problem"])
+        self.assertEqual(info["runs"][0]["u"], "b")
+        self.assertEqual(info["runs"][0]["status"], "done")
+        self.post("automation/cancel", plan)
+        self.assertEqual(self.get("state", 1)["timers"], [])
+
+    def test_automation_policy_independence(self):
+        self.post("config", dict(rev=0, PyPI="https://10.1.1.1/simple"))
+        args = dict(start=23, end=4, load=61, limit=2, rev=1)
+        self.post("automation/policy", args, 1, 403)
+        for bad in (dict(end=23), dict(limit=0), dict(load=True), dict(start=24)):
+            self.post("automation/policy", {**args, **bad}, status=422)
+        self.post("automation/policy", args)
+        self.post("automation/policy", args, status=409)
+        self.assertEqual(self.get("state")["policy"]["PyPI"], "https://10.1.1.1/simple")
+        self.post("config", dict(rev=2))
+        self.assertEqual(self.get("automation/state")["policy"]["load"], 61)
+        self.assertEqual(self.get("automation/state", 2)["policy"]["load"], 70)
+
+    def test_manual_trigger_keeps_daily_window(self):
+        sid = self.post("session", {})["id"]
+        ref = self.post("automation/save", dict(name="例行", body="检查"))
+        self.post("automation/publish", ref)
+        plan = self.post("automation/plan", dict(ref, sid=sid))
+        key = self.post("automation/trigger", plan)["id"]
+        now = datetime.datetime.fromisoformat("2026-12-23T01:00:00+08:00")
+        with patch("server.generate", return_value=("ok", 3)):
+            manual = s.tick(now, 90)
+            self.assertEqual(manual["id"], key)
+            s.execute(manual)
+            s.execute(s.tick(now, 0))
+        records = self.get("automation/state")["runs"]
+        self.assertEqual([r["day"] for r in records], ["2026-12-22", None])
+        self.assertTrue(all(r["timer"] == plan["id"] for r in records))
+
+    def test_existing_timer_upgrade(self):
+        # Reproduce the pre-automation six-column table from a previous installation.
+        with s.db(True) as c:
+            c.execute("drop table timers")
+            c.execute("create table timers(id text primary key,t text,u text,sid text,body text,last text)")
+            body = s.Job(kind="评测", sid=self.sid, text="ok", expected="ok", nightly=True)
+            c.execute("insert into timers values(?,?,?,?,?,?)",
+                      ("legacy", "a", "b", self.sid, body.model_dump_json(), "2026-12-22"))
+        s.init()
+        s.init()
+        plan = self.get("automation/state")["plans"][0]
+        self.assertEqual(plan["last"], "2026-12-22")
+        self.assertTrue(plan["enabled"])
+        now = datetime.datetime.fromisoformat("2026-12-23T00:00:00+08:00")
+        self.assertIsNone(s.tick(now, 0))
+        s.execute(s.tick(now + datetime.timedelta(days=1), 0))
+        self.assertEqual(self.get("automation/state")["runs"][0]["timer"], "legacy")
