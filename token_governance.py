@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import token_insights as insights
+import tenancy as mt
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Query
@@ -303,6 +304,9 @@ def usage(c, tenant, now, labels, p):
 
 
 def decide(c, t, now, labels, p, size, output, digest):
+    reason,_=mt.budget(c,t,now,labels["model"],size+output)
+    if reason:
+        return "block",reason,output
     if labels["user"] in p.paused:
         return "block", "成员已暂停", output
     if p.action == "observe":
@@ -427,6 +431,7 @@ class Meter:
             start=time.time()
             reason=""
             if kind=="MCP":
+                mt.before_call(c,self.tenant,self.user,self.task)
                 if self.user in p.paused:
                     reason="成员已暂停"
                 elif p.tool_guard:
@@ -468,6 +473,12 @@ class Meter:
             labels = identity(p,self.user,self.agent,self.task,model)
             start = time.time()
             cap = p.output if p.action != "observe" or p.optimize else 2048
+            assignment=c.execute("select dept from mt_people where t=? and u=?",(self.tenant,self.user)).fetchone()
+            if assignment and assignment[0]:
+                labels["department"]=assignment[0]
+            mt.before_call(c,self.tenant,self.user,self.task)
+            ceilings=mt.limits(c,self.tenant)
+            hard_cap=bool(ceilings.daily or ceilings.lifetime)
             decision,reason,cap = decide(c,self.tenant,start,labels,p,size,cap,digest)
             if decision == "degrade" and not can_cap:
                 decision, reason = "block", reason + " · HTTP 目标不支持缩减输出"
@@ -495,7 +506,7 @@ class Meter:
         n = None
         failed = True
         try:
-            settings = dict(gateway, _usage=raw, _cap=cap, _enforce=p.action!="observe" or p.optimize)
+            settings = dict(gateway, _usage=raw, _cap=cap, _enforce=hard_cap or p.action!="observe" or p.optimize)
             answer,n = send(settings,model,prompt)
             failed = False
             return answer, counts(raw,raw.get("total_tokens",n))[-1]

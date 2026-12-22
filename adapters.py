@@ -175,7 +175,7 @@ def _run_box(transport, cfg, image, task, source, script):
     box = SandboxSync.create(
         image,
         connection_config=config,
-        resource={"cpu": "1", "memory": "1Gi"},
+        resource={"cpu": str(cfg.get("cpu",1)), "memory": str(cfg.get("memory",1))+"Gi"},
         timeout=timedelta(minutes=3),
         network_policy=NetworkPolicy(defaultAction="deny", egress=rules),
     )

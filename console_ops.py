@@ -1,6 +1,7 @@
 """Tenant-scoped control plane. Runtime work stays on the existing job queue."""
 import json
 import math
+import tenancy as mt
 import os
 import time
 from collections import defaultdict
@@ -275,9 +276,14 @@ def launch(s,c,t,u,admin,b,p):
         job=s.Job(**args)
     except ValidationError:
         raise HTTPException(422,"会话或输入无效，合并后最多 12000 字符")
+    mt.allow(c,t,u,"evaluate" if item["kind"] in EXPERIMENTS else "design")
     k=s.submit(c,t,u,job)
     c.execute("insert into launches values(?,?,?,?)",(k,item["id"],item["rev"],s.dump(meta)))
     return {"id":k}
+
+
+def operation(kind):
+    return "evaluate" if kind in EXPERIMENTS or kind in ("评测对象","数据中心","评估器中心") else "design"
 
 
 def register(s):
@@ -287,10 +293,15 @@ def register(s):
         check(hours in (1,24,168,720))
         p=s.profiles(t)
         with s.db() as c:
+            rights=mt.grants(c,t,u)
             choices=catalog(c,t,u,p,admin)
+            if "design" not in rights:
+                choices["技能"]=[]
             records=[]
             for r in c.execute("""select * from current_bp where t=? and
                     (owner=? or (owner='' and ?)) order by stamp desc""",(t,u,admin)):
+                if operation(r["kind"]) not in rights:
+                    continue
                 spec=json.loads(r["spec"])
                 status=credential(p,spec["绑定服务"]) if r["kind"]=="凭据管理" else ""
                 records.append({**dict(r),"spec":spec,"binding":status})
@@ -328,6 +339,9 @@ def register(s):
     def history(key:str,a=Depends(s.auth)):
         t,u,admin=a
         with s.db() as c:
+            kind=c.execute("select kind from current_bp where id=? and t=? and (owner=? or (owner='' and ?))",(key,t,u,admin)).fetchone()
+            if kind:
+                mt.allow(c,t,u,operation(kind[0]))
             return [dict(r) for r in c.execute("""select rev,name,active,spec,stamp from blueprints
                 where id=? and t=? and (owner=? or (owner='' and ?)) order by rev desc""",(key,t,u,admin))]
 
@@ -375,12 +389,15 @@ def register(s):
                         c.execute("insert into sessions values(?,?,?,?,?)",(s.uid(),t,u,s.cfg(c,t)[0],row["name"]))
                     else:
                         check(isinstance(row.get("body"),str) and 0<len(row["body"].strip())<=30000)
+                        mt.content_guard(c,t,u,kind)
+                        mt.storage_guard(c,t,row["body"])
                         c.execute("insert into docs values(?,?,?,?,?,?)",(s.uid(),t,u,kind,row["name"],row["body"]))
                 return {"count":len(rows)}
             check(op in ("save","toggle","rollback"),"不支持的操作",404)
             kind=b.get("kind")
             check(isinstance(kind,str) and kind in SCHEMA)
             s.require(admin or kind not in ADMIN)
+            mt.allow(c,t,u,operation(kind))
             owner="" if kind in ADMIN else u
             prev=resource(c,t,owner,key,kind,False) if key else None
             rev=prev["rev"] if prev else 0

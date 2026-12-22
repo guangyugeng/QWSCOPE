@@ -48,7 +48,7 @@ async function api(path, body) {
   });
   let res = await r.json();
   if (!r.ok) {
-    if (r.status === 401) login();
+    if (r.status === 401 || (r.status===403 && path==="state")) login();
     throw Error(
       typeof res.detail === "string" ? res.detail : "参数无效，请检查输入",
     );
@@ -64,9 +64,10 @@ function login() {
   sessionStorage.clear();
   modal.close();
   $("header").innerHTML = $("nav").innerHTML = "";
-  main.innerHTML = `<form class="box login" onsubmit="event.preventDefault();sessionStorage.token=val('token');go(location.pathname==='/admin'?'租户总览':'首页')"><h1><span class=accent>◢ AgentOps</span> · ${location.pathname === "/admin" ? "管理端" : "工作台"}</h1><p>使用本机服务签发的访问令牌进入租户空间</p><input id=token type=password autocomplete=off placeholder="访问令牌" required><button class=primary>进入控制台 →</button></form>`;
+  main.innerHTML = `<form class="box login" onsubmit="event.preventDefault();sessionStorage.token=val('token');go(location.pathname==='/admin'?'租户总览':'首页')"><h1><span class=accent>◢ AgentOps</span> · ${location.pathname === "/admin" ? "管理端" : "工作台"}</h1><p>使用本机服务签发的访问令牌进入租户空间</p><input id=token type=password autocomplete=off placeholder="访问令牌" required><button class=primary>进入控制台 →</button><p><a href="/account">多租户账号登录</a>　<a href="/platform">平台管理</a></p></form>`;
 }
 function popup(s) {
+  modal.classList?.remove("mt");
   modal.innerHTML = btn("关闭", "modal.close()", "link") + s;
   if (!modal.open) modal.showModal();
 }
@@ -119,7 +120,7 @@ async function go(s) {
   }
   if (!data.sessions.some((x) => x.id === sid)) sid = data.sessions[0].id;
   $("header").innerHTML =
-    `<div><button onclick="document.body.classList.toggle('fold')">☰</button><strong><span class=accent>◢</span> AgentOps</strong><span class=role>${admin ? "管理端" : "用户端"}</span>${data.admin ? btn(admin ? "进入用户端" : "进入管理端", "location.href='/" + (admin ? "user" : "admin") + "'") : ""}<div class=grow></div><span class=wide>${esc(data.t)}　/　${esc(data.u)}</span>${btn("退出", "login()")}</div>`;
+    `<div><button onclick="document.body.classList.toggle('fold')">☰</button><strong><span class=accent>◢</span> AgentOps</strong><span class=role>${admin ? "管理端" : "用户端"}</span>${data.admin ? btn(admin ? "进入用户端" : "进入管理端", "location.href='/" + (admin ? "user" : "admin") + "'") : ""}<div class=grow></div><span class=wide>${esc(data.label||data.t)}　/　${esc(data.u)}</span>${btn("切换租户","enterprise.switcher()")}${btn("退出", "login()")}</div>`;
   let groups = {
     "": ["首页", "代码沙箱", "应用广场", "我的任务"],
     个人工作区: [
@@ -151,14 +152,25 @@ async function go(s) {
       ...Object.fromEntries(Object.entries(groups).slice(1)),
       监控: ["人工评审", "计费管理", "Grafana", "审计日志"],
     };
+  if (typeof enterprise!=="undefined") {
+    if(admin) groups["管理配置"].unshift("组织与权限");
+    if(data.grants?.includes("files"))groups[""].push("文件空间");
+    if(data.grants?.includes("shared"))groups[""].push("共享智能体");
+  }
   const extra=workspace.menu(admin);
   const navGroups={"":groups[""],...extra,...groups};
+  const can=key=>!data.grants||data.grants.includes(key);
+  const required={"代码沙箱":"sandbox","代码草稿":"sandbox","Harness":"design","技能":"design","智能体":"design","SOP":"design","定时任务":"schedule","记忆库":"knowledge","知识库":"knowledge","评测":"evaluate","评测集":"evaluate","应用广场":"design"};
   $("nav").innerHTML=Object.entries(navGroups).map(([h,items])=>{
+    if((h==="开发交付"&&!can("design"))||(h==="评测中心"&&!can("evaluate")))return "";
+    items=items.filter(x=>!required[x]||can(required[x]));
+    if(!items.length)return "";
     const links=items.map(x=>goBtn(x,x===page?"on":"")).join("");
     return h ? `<details ${items.includes(page)||h==="开发交付"?"open":""}><summary>${h}</summary>${links}</details>` : links;
   }).join("");
   document.body.classList.remove("fold");
   main.scrollTop = 0;
+  if (s==="组织与权限"||s==="共享智能体"||s==="文件空间")return enterprise.render(s);
   if ((Object.values(extra).flat().includes(s) && s!=="模型接入") ||
       (admin && ["人工评审","计费管理"].includes(s))) return workspace.render(s);
   const d = data,
@@ -169,7 +181,8 @@ async function go(s) {
   let body = "",
     title = "<h1>" + s + "</h1>",
     session = `<div class=row><span>会话</span><select onchange="sid=this.value">${d.sessions.map((x) => '<option value="' + x.id + '" ' + (x.id === sid ? "selected" : "") + ">" + esc(x.name) + " · v" + x.rev + "</option>").join("")}</select>${btn("＋ 新建会话", "createSession()")}</div>`;
-  const form = `<div class=ask><textarea id=text placeholder="输入关键词查找知识库，或选择已接入的内网服务执行任务"></textarea><div class=row><select id=kind>${options(["检索", "模型", "SOP", "AgentScope", "ReMe", "MCP"])}</select><select id=task>${options(["auto", "chat", "code", "plan", "review"])}</select><select id=skill><option value="">不附加技能</option>${options(d.docs.filter((x) => x.kind === "技能").map((x) => x.name))}</select><label><input type=checkbox id=complex>复杂任务</label><label><input type=checkbox id=cache>精确缓存</label><label><input type=checkbox id=remember>将本次模型回复存入记忆库</label><div class=grow></div>${btn("运行 →", "run()", "blue")}</div></div>`;
+  const modes=["检索","模型","SOP","AgentScope","ReMe","MCP"].filter(x=>x==="MCP"?can("tool"):can("knowledge")&&(["检索","ReMe"].includes(x)||can("model")));
+  const form = !modes.length ? '<p>当前角色未授权对话或检索，请通过侧栏使用已授权功能。</p>' : `<div class=ask><textarea id=text placeholder="输入关键词查找知识库，或选择已接入的内网服务执行任务"></textarea><div class=row><select id=kind>${options(modes)}</select><select id=task>${options(["auto", "chat", "code", "plan", "review"])}</select><select id=skill><option value="">不附加技能</option>${options(d.docs.filter((x) => x.kind === "技能").map((x) => x.name))}</select><label><input type=checkbox id=complex>复杂任务</label><label><input type=checkbox id=cache>精确缓存</label><label><input type=checkbox id=remember>将本次模型回复存入记忆库</label><div class=grow></div>${btn("运行 →", "run()", "blue")}</div></div>`;
   if (s === "Harness") {
     body =
       session +
@@ -202,7 +215,7 @@ async function go(s) {
       goBtn("沙箱制品源") +
       goBtn("代码沙箱");
   } else if (s === "首页") {
-    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${btn("添加为夜间任务", "run(true)") + goBtn("应用广场") + goBtn("代码沙箱")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
+    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${(can("schedule")&&modes.length?btn("添加为夜间任务", "run(true)"):"") + (can("design")?goBtn("应用广场"):"") + (can("sandbox")?goBtn("代码沙箱"):"")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
     return;
   } else if (s === "代码沙箱") {
     body =

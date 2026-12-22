@@ -13,10 +13,17 @@ from night import day_key
 from integrations import recall, grade, remote_run
 import tracing, console_ops, sys
 import token_governance as tg
+import tenancy as mt
+from itertools import count
 from router import Task, route
-from adapters import profiles, request, generate, sandbox
+from adapters import profiles as raw_profiles, request, generate, sandbox
 
 DB = os.getenv("DB", "agentops.db")
+
+
+def profiles(t):
+    with db() as c:
+        return mt.profile(c,t,raw_profiles(t))
 
 
 def dump(x):
@@ -28,20 +35,21 @@ def uid():
 
 
 @contextmanager
-def db(write=False):
-    c = sqlite3.connect(DB, timeout=10)
+def db(write=False, create=False):
+    c = mt.connect(DB, create)
     c.row_factory = sqlite3.Row
     try:
         with c:
             if write:
                 c.execute("BEGIN IMMEDIATE")
+                mt.verify_write(c)
             yield c
     finally:
         c.close()
 
 
-def init():
-    with db() as c:
+def init(create=False):
+    with db(create=create) as c:
         c.executescript("""
         pragma journal_mode=WAL;
         create table if not exists members(key text primary key,t text,u text,admin int,unique(t,u));
@@ -59,6 +67,7 @@ def init():
 
         c.executescript(console_ops.DDL)
         tg.init(c)
+        mt.initialize(c)
         columns = {x[1] for x in c.execute("pragma table_info(spans)")}
         for col in ["trace_id", "span_id", "parent_id"]:
             if col not in columns:
@@ -73,6 +82,7 @@ def issue(c, t, u, admin):
     if not all(re.fullmatch(r"[\w.-]{1,40}", x) for x in (t, u)):
         raise HTTPException(400, "名称无效")
     token = secrets.token_urlsafe(32)
+    mt.register_member(c,t,u,digest(token))
     c.execute(
         "insert into members values(?,?,?,?) on conflict(t,u) do update set key=excluded.key,admin=excluded.admin",
         (digest(token), t, u, int(admin)),
@@ -80,15 +90,10 @@ def issue(c, t, u, admin):
     return token
 
 
-def auth(r: Request):
-    with db() as c:
-        row = c.execute(
-            "select t,u,admin from members where key=?",
-            (digest(r.headers.get("authorization", "").removeprefix("Bearer ")),),
-        ).fetchone()
-        if not row:
-            raise HTTPException(401, "访问令牌无效")
-        return tuple(row)
+async def auth(r: Request):
+    actor, store = await asyncio.to_thread(mt.principal, sys.modules[__name__], mt.bearer(r))
+    with mt.request_scope(store,mt.bearer(r)):
+        yield actor
 
 
 def require(flag):
@@ -133,6 +138,7 @@ class Job(BaseModel):
 
 
 def submit(c, t, u, j):
+    mt.job_guard(c,t,u,j.kind,j.nightly)
     admin = c.execute("select admin from members where t=? and u=?", (t, u)).fetchone()
     require(admin and (admin[0] or j.kind not in ("RSI", "本地迭代")))
     require(
@@ -253,10 +259,15 @@ def execute(r):
                 ]
                 policy = cfg(c, t, rev)[1]
                 current = cfg(c, t)[1]
+                share=c.execute("select share from mt_runs where job=?",(k,)).fetchone()
+                mt.job_guard(c,t,u,mode,j.get("nightly"),share[0] if share else None)
+                quota=mt.limits(c,t)
+                rights=mt.grants(c,t,u)
                 console_ops.guard(c,t,u,mode,text,p,False)
                 linked = c.execute("select meta,resource from launches where job=?", (k,)).fetchone()
                 meta = json.loads(linked["meta"]) if linked else {}
                 if linked:
+                    mt.allow(c,t,u,"evaluate" if meta.get("kind") in console_ops.EXPERIMENTS else "design")
                     console_ops.resource(c,t,u,linked["resource"])
                 if meta.get("model") and mode in ("模型","AgentScope"):
                     current["enabled"] = list(set(current.get("enabled",p["gateway"]["models"])) & {meta["model"]})
@@ -274,6 +285,8 @@ def execute(r):
             limits = meter.p
 
             def docs(kind):
+                if mt.content_right(kind) not in rights:
+                    return []
                 with db() as c:
                     return [
                         dict(x)
@@ -455,7 +468,7 @@ def execute(r):
             elif mode == "代码":
                 layer = "Sandbox"
                 with span(k, layer):
-                    out, bad = sandbox(p["sandbox"], policy, j)
+                    out, bad = sandbox(dict(p["sandbox"],cpu=quota.cpu,memory=quota.memory), policy, j)
                     if bad:
                         raise RuntimeError()
             elif mode == "MCP":
@@ -597,6 +610,10 @@ def execute(r):
                                     else None
                                 )
                             if hit:
+                                with db() as c:
+                                    mt.before_call(c,t,u,k)
+                                    granted=mt.limits(c,t).models
+                                    require(granted is None or model in granted)
                                 answer, n = hit
                                 saved += n
                                 meter.cached(model, n)
@@ -638,6 +655,8 @@ def execute(r):
                 layer = "Memory.Write"
                 with span(k, layer):
                     with db(True) as c:
+                        mt.allow(c,t,u,"knowledge")
+                        mt.storage_guard(c,t,out[:4000])
                         c.execute(
                             "insert into docs values(?,?,?,?,?,?)",
                             (uid(), t, u, "记忆库", text[:60], out[:4000]),
@@ -701,13 +720,25 @@ def tick(now=None, pressure=None):
                 c.execute("update timers set last=? where id=?", (day, r["id"]))
         for r in c.execute("""select * from jobs a where status='queued' and not exists
         (select 1 from jobs b where b.sid=a.sid and b.status='running') order by created"""):
+            try:
+                job = json.loads(r["body"])
+                link = c.execute("select share from mt_runs where job=?",(r["id"],)).fetchone()
+                mt.job_guard(c,r["t"],r["u"],job["kind"],job.get("nightly"),link[0] if link else None)
+                q = mt.limits(c,r["t"])
+            except HTTPException:
+                c.execute("update jobs set status='cancelled',output='租户、角色或共享授权已变更' where id=?",(r["id"],))
+                continue
+            if job["kind"]=="代码" and c.execute(
+                """select count(*) from jobs where t=? and status='running'
+                   and json_extract(body,'$.kind')='代码'""",(r["t"],)).fetchone()[0]>=q.slots:
+                continue
             p = cfg(c, r["t"])[1]
             if (
                 c.execute(
                     "select count(*) from jobs where t=? and status='running'",
                     (r["t"],),
                 ).fetchone()[0]
-                >= p["limit"]
+                >= min(q.workers,p["limit"])
             ):
                 continue
             c.execute(
@@ -717,11 +748,30 @@ def tick(now=None, pressure=None):
             return r
 
 
+rotation = count()
+
+
 def work():
-    r = tick()
-    if r:
-        execute(r)
-    return bool(r)
+    # Round robin across database files. A missing volume must not stop other queues.
+    with db() as c:
+        stores = [x[0] for x in c.execute(
+            "select distinct store from mt_tenants where state='active' order by store"
+        )]
+    if not stores:
+        return False
+    start = next(rotation) % len(stores)
+    for store in stores[start:] + stores[:start]:
+        with mt.use(store):
+            try:
+                r = tick()
+            except sqlite3.Error:
+                import logging
+                logging.exception("Tenant queue unavailable")
+                continue
+            if r:
+                execute(r)
+                return True
+    return False
 
 
 async def worker():
@@ -740,6 +790,15 @@ async def worker():
 async def lifespan(app):
     enforce()
     init()
+    with db() as c:
+        stores=[r[0] for r in c.execute("select store from mt_tenants where store<>''")]
+    for store in stores:
+        with mt.use(store):
+            try:
+                init()
+            except sqlite3.Error:
+                import logging
+                logging.exception("Tenant database unavailable")
     workers = [
         asyncio.create_task(worker()) for _ in range(int(os.getenv("WORKERS", "3")))
     ]
@@ -753,6 +812,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 tg.mount(app, db, auth, log, profiles)
+mt.mount(sys.modules[__name__])
 
 
 @app.get("/admin")
@@ -782,7 +842,10 @@ def state(a=Depends(auth)):
             return [dict(x) for x in c.execute(sql, args)]
 
         rev, policy = cfg(c, t)
+        rights=mt.grants(c,t,u)
         info = dict(
+            grants=rights,
+            label=mt.tenant(c,t)["label"],
             t=t,
             u=u,
             admin=admin,
@@ -796,7 +859,7 @@ def state(a=Depends(auth)):
             sessions=rows(
                 "select * from sessions where t=? and u=? order by rowid desc", t, u
             ),
-            docs=rows("select * from docs where t=? and u=? order by rowid desc", t, u),
+            docs=[x for x in rows("select * from docs where t=? and u=? order by rowid desc", t, u) if mt.content_right(x["kind"]) in rights],
             timers=rows("select * from timers where t=? and u=?", t, u),
             jobs=rows(
                 'select id,u,sid,status,created,model,used,saved,json_extract(body,"$.kind") kind,substr(output,1,80) preview from jobs where t=? and (u=? or ?) order by created desc limit 100',
@@ -875,6 +938,9 @@ def check_run(key: str, a=Depends(auth)):
 def run(j: Job, a=Depends(auth)):
     t, u, admin = a
     with db(True) as c:
+        mt.job_guard(c,t,u,j.kind,j.nightly)
+        if j.skill:
+            mt.allow(c,t,u,"design")
         if j.kind == "RSI":
             require(
                 admin
@@ -936,11 +1002,17 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
                 and isinstance(b.get("body"), str)
                 and 0 < len(b["body"]) <= 30000
             )
+            mt.content_guard(c,t,u,b["kind"])
+            mt.storage_guard(c,t,b["body"])
             c.execute(
                 "insert into docs values(?,?,?,?,?,?)",
                 (k, t, u, b["kind"], name, b["body"]),
             )
         elif kind in ["docs", "timers"]:
+            if kind=="docs":
+                doc=c.execute("select kind from docs where t=? and u=? and id=?",(t,u,b.get("id"))).fetchone()
+                if doc:
+                    mt.content_guard(c,t,u,doc[0])
             c.execute(
                 "delete from " + kind + " where t=? and u=? and id=?",
                 (t, u, b.get("id")),
@@ -958,6 +1030,7 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
                     "select 1 from members where t=? and u=? and admin=1", (t, name)
                 ).fetchone()
             )
+            log(c,t,u,"签发成员令牌 "+name)
             return dict(token=issue(c, t, name, False))
         elif kind == "candidate":
             require(admin)
@@ -971,6 +1044,7 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
             )
             result = json.loads(row["output"])
             require(result.get("improved") and result.get("candidate"))
+            mt.storage_guard(c,t,result["candidate"])
             c.execute(
                 "insert into docs values(?,?,?,?,?,?)",
                 (k, t, u, "智能体", "候选 · " + row["id"][:8], result["candidate"]),
@@ -1089,10 +1163,27 @@ if __name__ == "__main__":
     import sys, uvicorn
 
     init()
-    if len(sys.argv) > 1:
-        _, role, t, u = sys.argv
-        assert role in ("admin", "user")
+    if len(sys.argv)==3 and sys.argv[1]=="platform":
         with db(True) as c:
-            print(issue(c, t, u, role == "admin"))
+            token=mt.root_key(c,sys.argv[2])
+        print(token)
+    elif len(sys.argv)==3 and sys.argv[1]=="migrate":
+        mt.migrate(sys.modules[__name__],sys.argv[2])
+        print("迁移完成，核对后在平台恢复租户")
+    elif len(sys.argv) > 1:
+        _, role, t, u = sys.argv
+        if role not in ("admin","user"):
+            raise SystemExit("用法: platform NAME | migrate TENANT | admin/user TENANT USER")
+        with db() as c:
+            r=c.execute("select store from mt_tenants where t=?",(t,)).fetchone()
+        if not r and role=="admin":
+            token=mt.provision(sys.modules[__name__],mt.Provision(tenant=t,owner=u),"CLI")["token"]
+        else:
+            if not r:
+                raise SystemExit("请先创建租户管理员")
+            with mt.use(r[0]),db(True) as c:
+                token=issue(c,t,u,role=="admin")
+                mt.event(c,"CLI","重签 "+role,t,u)
+        print(token)
     else:
         uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", 8800)))

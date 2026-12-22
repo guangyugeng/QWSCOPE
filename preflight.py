@@ -16,7 +16,7 @@ for key, v in p.items():
             raise KeyError("missing token")
         if v.get("ca") and not os.path.isfile(v["ca"]):
             raise FileNotFoundError()
-        if key == "sandbox":
+        if key == "sandbox" or key.startswith("sandbox_"):
             endpoint("https://" + v["domain"])
             for name in ("PyPI", "npm", "Maven", "OCI"):
                 if not v[name]:

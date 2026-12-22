@@ -1,5 +1,7 @@
 # AgentOps 内网服务版
 
+**企业多租户版**　请先阅读[三级管理、部署与旧库迁移](TENANCY.md)。本版包含[Token 治理](TOKEN_GOVERNANCE.md)。新租户默认独立建库，存量租户保留原有共享库，升级前请完整备份。平台运营入口为 [/platform](http://127.0.0.1:8800/platform)，账号切换入口为 [/account](http://127.0.0.1:8800/account)。
+
 本版新增应用广场、版本化运行时、工具策略、评测与可观测管理。使用前请阅读[控制台操作和边界](CONSOLE.md)，特别是首次启用 MCP 策略的影响。
 
 ## 集成版说明
@@ -18,6 +20,7 @@
 
 ```sh
 sh install.sh
+sh start.sh platform ops
 sh start.sh admin demo owner
 sh start.sh user demo analyst
 sh start.sh
@@ -55,7 +58,7 @@ services.json 初始为空。以 services.example.json 为参考，为每个租�
 
 平台运维先在 services.json 中登记 OpenSandbox HTTPS 域名、密钥变量名、内网 CA 以及可选源地址。OCI 需填完整私库镜像名并锁定真实 sha256 摘要。示例全零摘要不可用。管理员从沙箱制品源选择各项并保存，新会话绑定新策略。撤销源时应从运维允许清单移除，旧会话运行也会重新校验。
 
-每次执行临时创建一台 1 CPU、1 GiB、最长 3 分钟的沙箱并请求回收，不延续上次安装的依赖。镜像需预装 sh、base64、mktemp 和对应解释器或 JDK、Maven，内置可信 CA。PyPI 仅装二进制轮子，npm 禁止安装脚本，Maven 使用内网镜像。私库认证由内网只读代理及镜像拉取服务承担，不把密钥放进用户代码。当前使用 OpenSandbox 1.3.1 的 server proxy 兼容路径，SDK 已提示此路径进入维护模式。正式接入时应验证集群版本、网络策略、权限隔离、资源限制和 ingress。没有随包安装 OpenSandbox 服务端。
+每次执行临时创建一台默认 1 CPU、1 GiB、最长 3 分钟的沙箱并请求回收，不延续上次安装的依赖。镜像需预装 sh、base64、mktemp 和对应解释器或 JDK、Maven，内置可信 CA。PyPI 仅装二进制轮子，npm 禁止安装脚本，Maven 使用内网镜像。私库认证由内网只读代理及镜像拉取服务承担，不把密钥放进用户代码。当前使用 OpenSandbox 1.3.1 的 server proxy 兼容路径，SDK 已提示此路径进入维护模式。正式接入时应验证集群版本、网络策略、权限隔离、资源限制和 ingress。没有随包安装 OpenSandbox 服务端。
 
 ## 四个组件的启用和核验
 
