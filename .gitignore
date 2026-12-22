@@ -1,0 +1,64 @@
+# Dependency directories
+node_modules/
+bower_components/
+jspm_packages/
+vendor/
+packages/*/node_modules/
+
+# Python environments and installed packages
+.venv/
+venv/
+env/
+ENV/
+virtualenv/
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+pip-wheel-metadata/
+site-packages/
+
+# JavaScript package/build caches
+.npm/
+.pnpm-store/
+.yarn/
+.parcel-cache/
+.turbo/
+.next/
+.nuxt/
+.svelte-kit/
+
+# Build outputs
+dist/
+build/
+out/
+target/
+coverage/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+.cache/
+
+# Local databases and runtime data
+*.sqlite
+*.sqlite3
+*.db
+data/
+uploads/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
