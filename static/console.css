@@ -1,0 +1,20 @@
+nav details summary{cursor:pointer;font-size:13px;color:#536079;padding:10px 12px;border-radius:8px}
+nav details[open] summary,nav summary:hover{background:#e9ecf7;color:#182345}
+nav details button{padding-left:19px}
+.cp h1{margin:0;font-size:24px}
+.cp h2{margin:32px 0 12px}
+.cp>.row:first-child{margin-top:0}
+.cp .notice{margin:20px 0 24px;line-height:1.8;border-left:3px solid #4781ff}
+.cp .scroll{border:1px solid #e7eaf1;border-radius:12px;margin-top:14px}
+.cp td,.cp th{white-space:nowrap;text-align:left}
+.cp td:first-child{max-width:260px;white-space:normal}
+.cp td:first-child,.cf label{overflow-wrap:anywhere}
+.cp tr:hover td{background:#f8faff}
+.cf-clip{display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.cf label{display:block;margin-top:12px;font-weight:500}
+.cf label small{display:block;margin-top:-12px;margin-bottom:14px}
+.cf textarea{min-height:88px}
+.cf select[multiple]{min-height:95px}
+.cf [role=alert]{color:#b33625}
+.cp .grid article b{font-size:22px}
+@media(max-width:620px){.cp .row input{width:100%}.cp .grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cp article{margin:0;padding:10px}}

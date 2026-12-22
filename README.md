@@ -1,5 +1,7 @@
 # AgentOps 内网服务版
 
+本版新增应用广场、版本化运行时、工具策略、评测与可观测管理。使用前请阅读[控制台操作和边界](CONSOLE.md)，特别是首次启用 MCP 策略的影响。
+
 ## 集成版说明
 
 服务端依赖 ReMe、OpenJudge、OpenTelemetry SDK 和 AgentLoop 官方 Python 客户端。默认不启用外部控制面及 OTLP 导出。未包含内网大模型、AgentLoop 服务端、Grafana、Collector 和容器集群。所有实际调用均需配好对应内网服务。JEV 本轮未接入。已移除 Piccolo，未引入 AgentTeams。

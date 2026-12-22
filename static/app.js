@@ -68,7 +68,7 @@ function login() {
 }
 function popup(s) {
   modal.innerHTML = btn("关闭", "modal.close()", "link") + s;
-  modal.showModal();
+  if (!modal.open) modal.showModal();
 }
 modal.onclose = () => {
   clearTimeout(timer);
@@ -151,15 +151,16 @@ async function go(s) {
       ...Object.fromEntries(Object.entries(groups).slice(1)),
       监控: ["人工评审", "计费管理", "Grafana", "审计日志"],
     };
-  $("nav").innerHTML = Object.entries(groups)
-    .map(
-      ([h, items]) =>
-        (h ? "<section>" + h + "</section>" : "") +
-        items.map((x) => goBtn(x, x === page ? "on" : "")).join(""),
-    )
-    .join("");
+  const extra=workspace.menu(admin);
+  const navGroups={"":groups[""],...extra,...groups};
+  $("nav").innerHTML=Object.entries(navGroups).map(([h,items])=>{
+    const links=items.map(x=>goBtn(x,x===page?"on":"")).join("");
+    return h ? `<details ${items.includes(page)||h==="开发交付"?"open":""}><summary>${h}</summary>${links}</details>` : links;
+  }).join("");
   document.body.classList.remove("fold");
   main.scrollTop = 0;
+  if ((Object.values(extra).flat().includes(s) && s!=="模型接入") ||
+      (admin && ["人工评审","计费管理"].includes(s))) return workspace.render(s);
   const d = data,
     p = d.policy,
     z = d.totals,
@@ -181,7 +182,7 @@ async function go(s) {
       form +
       btn("保存当前指令", "saveAgent()") +
       "</div>";
-    main.innerHTML = title + body;
+    main.innerHTML = title + goBtn("Harness 配置") + goBtn("智能体运行时") + body;
     $("#kind").value = "AgentScope";
     return;
   } else if (s === "MCP 接入") {
@@ -208,30 +209,7 @@ async function go(s) {
       session +
       `<div class=row><select id=lang onchange="editCode()">${options(["Python", "Node.js", "Java"])}</select><input class=grow id=deps placeholder="依赖用空格分隔，如 requests==2.32.5">${btn("内网模型写代码", "writeCode()") + btn("下载", "downloadCode()") + btn("保存草稿", "draft()") + btn("运行代码", "run(false,'代码')", "blue")}</div><div id=editor></div><p>依赖格式为 包名==版本、包名@版本 或 group:artifact:版本。每次运行创建独立 OpenSandbox，沿用会话锁定的制品源策略。</p>`;
   } else if (s === "应用广场") {
-    body =
-      "<div class=grid>" +
-      [
-        "知识库",
-        "智能体",
-        "代码沙箱",
-        "评测",
-        "记忆库",
-        "SOP",
-        "定时任务",
-        "技能",
-      ]
-        .map(
-          (x, i) =>
-            '<article><img alt="" src="/' +
-            i +
-            '.webp"><h3>' +
-            x +
-            "</h3>" +
-            goBtn(x, "link") +
-            "</article>",
-        )
-        .join("") +
-      "</div>";
+    return showGallery();
   } else if (kinds.includes(s)) {
     body =
       (s==="记忆库"?session+'<div class=box><h2>ReMe · 跨会话召回</h2><p>按当前成员的记忆匹配相关内容，最多返回 5 条。删除记忆不会清除原会话。</p><div class=row><input class=grow id=text placeholder="输入问题或关键词">'+btn('检索记忆',"run(false,'ReMe')",'blue')+'</div></div>':'')+
@@ -351,15 +329,7 @@ async function go(s) {
         ({ReMe:"本地 BM25 召回",OpenJudge:"本地评分器",OpenTelemetry:d.exporting?"本地记录 + 内网 OTLP 已配置":"本地记录"})[x] || (d.services.includes(x) ? "已登记，连通性请查调用链" : "未登记"),
       ]),
     );
-  else if (s === "人工评审")
-    body =
-      "<p>按任务查看输入、执行记录和结果，进入详情提交评审意见。</p>" +
-      jobs(d.jobs.filter((x) => x.status === "done"));
-  else if (s === "计费管理")
-    body =
-      cards({ "实际报告 Token": used, 精确缓存节省: saved }) +
-      '<div class=box><label>内部折算单价（元 / 百万 Token）<input type=number min=0 step=0.01 oninput="estimate(this.value)"></label><p id=amount>输入内部单价估算费用，仅按已上报总量计算。</p></div>';
-  else if (s === "模型路由")
+  else if (s === "模型路由" || s === "模型接入")
     body =
       "<p>按任务类型、复杂度、上下文和预算筛选内网模型，选择符合条件的最低成本候选。</p>" +
       table(
@@ -412,6 +382,8 @@ async function go(s) {
         : "") +
       btn("刷新", "go(page)") +
       jobs(d.jobs.filter((x) => s !== "我的任务" || x.sid === sid));
+  if (["技能","记忆库","知识库","会话管理","智能体","评测集"].includes(s))
+    title+=btn("批量导入","workspace.imports()")+" ";
   main.innerHTML = title + body;
   if (s === "代码沙箱") editCode();
 }
@@ -446,7 +418,7 @@ async function detail(id) {
       esc(formatResult(x.output || "等待输出")) +
       "</pre>" +
       (j.kind==="RSI"&&x.status==="done"&&admin?'<p>本地提交完成，远端结果请查询</p>'+btn('查询 AgentLoop 进度','checkRemote()','blue')+'<pre id=remote></pre>':'')+
-      (admin&&['本地迭代','提示词优化'].includes(j.kind)&&x.status==='done'&&x.reviews.some(r=>r.verdict==='通过')&&JSON.parse(x.output).improved?btn('保存候选为新智能体','adopt()','primary'):'')+
+      (admin&&['本地迭代','提示词优化'].includes(j.kind)&&x.status==='done'&&x.reviews.at(-1)?.verdict==='通过'&&JSON.parse(x.output).improved?btn('保存候选为新智能体','adopt()','primary'):'')+
       cards({ Token: x.used ?? "未知", 节省: x.saved }) +
       table(
         "环节 耗时 状态 Span 父级",
