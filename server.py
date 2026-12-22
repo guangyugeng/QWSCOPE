@@ -11,7 +11,7 @@ from offline import check_sources
 from offline import enforce
 from night import day_key
 from integrations import recall, grade, remote_run
-import tracing, console_ops, sys
+import tracing, console_ops, sys, office_api
 import token_governance as tg
 from router import Task, route
 from adapters import profiles, request, generate, sandbox
@@ -59,6 +59,7 @@ def init():
 
         c.executescript(console_ops.DDL)
         tg.init(c)
+        c.executescript(office_api.DDL)
         columns = {x[1] for x in c.execute("pragma table_info(spans)")}
         for col in ["trace_id", "span_id", "parent_id"]:
             if col not in columns:
@@ -262,7 +263,8 @@ def execute(r):
                     current["enabled"] = list(set(current.get("enabled",p["gateway"]["models"])) & {meta["model"]})
 
                 # Use the name captured at launch, even after a runtime is renamed.
-                agent = meta.get("name") or mode
+                office_job = c.execute("select 1 from office_jobs where job=?", (k,)).fetchone()
+                agent = "日常办公智能体" if office_job else meta.get("name") or mode
                 if not linked and mode == "AgentScope":
                     template = c.execute(
                         "select name from docs where t=? and u=? and kind='智能体' and body=? order by rowid desc limit 1",
@@ -274,6 +276,8 @@ def execute(r):
             limits = meter.p
 
             def docs(kind):
+                if office_job:
+                    return []
                 with db() as c:
                     return [
                         dict(x)
@@ -529,7 +533,7 @@ def execute(r):
                             dict(memory=memory, knowledge=matches, skill=skill)
                         )[:6500]
                         with db() as c:
-                            history = [
+                            history = [] if office_job else [
                                 (json.loads(x[0])["text"], x[1])
                                 for x in c.execute(
                                     "select body,output from jobs where sid=? and status='done' and json_extract(body,'$.kind') in ('模型','AgentScope') order by created desc limit 4",
@@ -753,6 +757,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 tg.mount(app, db, auth, log, profiles)
+office_api.register(sys.modules[__name__])
 
 
 @app.get("/admin")

@@ -1,5 +1,7 @@
 # AgentOps 内网服务版
 
+**办公文档沙箱**　安装、依赖和验收请先读 [OFFICE.md](OFFICE.md)。入口为用户端「办公文档」。此版本已整合应用广场业务模板与 Token Core。执行 sh install.sh 即可在项目私有目录安装 LibreOffice、中文字体和中文 OCR。推荐 glibc 2.36+。离线整包内含 wheels 和 office-dist，源码包不含这两个依赖目录。
+
 本版新增应用广场、版本化运行时、工具策略、评测与可观测管理。使用前请阅读[控制台操作和边界](CONSOLE.md)，特别是首次启用 MCP 策略的影响。
 
 ## 集成版说明

@@ -170,3 +170,4 @@ websockets==17.4
 wsproto==1.3.2
 yarl==1.25.1
 zstandard==0.26.0
+-r office-requirements.txt

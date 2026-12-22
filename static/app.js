@@ -60,6 +60,7 @@ window.onunhandledrejection = (e) => {
   notify(e.reason.message);
 };
 function login() {
+  if(typeof Office!=="undefined") Office.leave();
   clearTimeout(timer);
   sessionStorage.clear();
   modal.close();
@@ -108,6 +109,7 @@ function cards(o) {
   );
 }
 async function go(s) {
+  if(page==="办公文档" && typeof Office!=="undefined" && !Office.leave(true)) return;
   modal.close();
   data = await api("state");
   admin = data.admin && location.pathname != "/user";
@@ -121,7 +123,7 @@ async function go(s) {
   $("header").innerHTML =
     `<div><button onclick="document.body.classList.toggle('fold')">☰</button><strong><span class=accent>◢</span> AgentOps</strong><span class=role>${admin ? "管理端" : "用户端"}</span>${data.admin ? btn(admin ? "进入用户端" : "进入管理端", "location.href='/" + (admin ? "user" : "admin") + "'") : ""}<div class=grow></div><span class=wide>${esc(data.t)}　/　${esc(data.u)}</span>${btn("退出", "login()")}</div>`;
   let groups = {
-    "": ["首页", "代码沙箱", "应用广场", "我的任务"],
+    "": ["首页", "办公文档", "代码沙箱", "应用广场", "我的任务"],
     个人工作区: [
       "Harness",
       "智能体",
@@ -137,7 +139,7 @@ async function go(s) {
   };
   if (admin)
     groups = {
-      "": ["租户总览", "首页", "代码沙箱", "应用广场", "我的任务"],
+      "": ["租户总览", "首页", "办公文档", "代码沙箱", "应用广场", "我的任务"],
       管理配置: [
         "沙箱制品源",
         "AgentLoop RSI",
@@ -170,6 +172,7 @@ async function go(s) {
     title = "<h1>" + s + "</h1>",
     session = `<div class=row><span>会话</span><select onchange="sid=this.value">${d.sessions.map((x) => '<option value="' + x.id + '" ' + (x.id === sid ? "selected" : "") + ">" + esc(x.name) + " · v" + x.rev + "</option>").join("")}</select>${btn("＋ 新建会话", "createSession()")}</div>`;
   const form = `<div class=ask><textarea id=text placeholder="输入关键词查找知识库，或选择已接入的内网服务执行任务"></textarea><div class=row><select id=kind>${options(["检索", "模型", "SOP", "AgentScope", "ReMe", "MCP"])}</select><select id=task>${options(["auto", "chat", "code", "plan", "review"])}</select><select id=skill><option value="">不附加技能</option>${options(d.docs.filter((x) => x.kind === "技能").map((x) => x.name))}</select><label><input type=checkbox id=complex>复杂任务</label><label><input type=checkbox id=cache>精确缓存</label><label><input type=checkbox id=remember>将本次模型回复存入记忆库</label><div class=grow></div>${btn("运行 →", "run()", "blue")}</div></div>`;
+  if (s === "办公文档") return Office.start();
   if (s === "Harness") {
     body =
       session +
@@ -202,7 +205,7 @@ async function go(s) {
       goBtn("沙箱制品源") +
       goBtn("代码沙箱");
   } else if (s === "首页") {
-    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${btn("添加为夜间任务", "run(true)") + goBtn("应用广场") + goBtn("代码沙箱")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
+    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${btn("添加为夜间任务", "run(true)") + goBtn("应用广场") + goBtn("办公文档") + goBtn("代码沙箱")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
     return;
   } else if (s === "代码沙箱") {
     body =

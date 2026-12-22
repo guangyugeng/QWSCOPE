@@ -68,3 +68,7 @@ wheels/
 *.whl
 *.whl.part*
 *.db-*
+
+# AgentOps private office runtime and offline media
+.agentops/
+office-dist/

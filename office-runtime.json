@@ -1,0 +1,20 @@
+{
+  "name": "office-linux-x86_64.tar.xz",
+  "sha256": "e261c2d8af917a82922011911345415c29611625d2fb754135cdc81bf4821761",
+  "manifest": "02c334d31c1368c948920e4cc5b1a7cc4b32208e8b31f73a4c9e89fb724ffcf6",
+  "libreoffice": "26.2.7.3",
+  "tesseract": "5.5.4",
+  "tesserocr": "2.13.0",
+  "languages": [
+    "chi_sim",
+    "chi_tra",
+    "eng"
+  ],
+  "platform": "Linux x86_64",
+  "fonts": [
+    "Noto Sans CJK SC",
+    "Noto Serif CJK SC",
+    "Liberation Sans",
+    "Liberation Serif"
+  ]
+}
