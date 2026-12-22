@@ -1,5 +1,9 @@
 # AgentOps 内网服务版
 
+**AgentScope 工作区**　部署前阅读 [SANDBOX.md](SANDBOX.md)。代码沙箱始终走官方管理器，办公文档可按租户启用独立远程镜像。
+
+**办公文档沙箱**　安装、依赖和验收请先读 [OFFICE.md](OFFICE.md)。入口为用户端「办公文档」。此版本已整合应用广场业务模板与 Token Core。源码包不含 wheels，离线整包包含 Python wheels。
+
 本版新增应用广场、版本化运行时、工具策略、评测与可观测管理。使用前请阅读[控制台操作和边界](CONSOLE.md)，特别是首次启用 MCP 策略的影响。
 
 ## 集成版说明
@@ -55,7 +59,7 @@ services.json 初始为空。以 services.example.json 为参考，为每个租�
 
 平台运维先在 services.json 中登记 OpenSandbox HTTPS 域名、密钥变量名、内网 CA 以及可选源地址。OCI 需填完整私库镜像名并锁定真实 sha256 摘要。示例全零摘要不可用。管理员从沙箱制品源选择各项并保存，新会话绑定新策略。撤销源时应从运维允许清单移除，旧会话运行也会重新校验。
 
-每次执行临时创建一台 1 CPU、1 GiB、最长 3 分钟的沙箱并请求回收，不延续上次安装的依赖。镜像需预装 sh、base64、mktemp 和对应解释器或 JDK、Maven，内置可信 CA。PyPI 仅装二进制轮子，npm 禁止安装脚本，Maven 使用内网镜像。私库认证由内网只读代理及镜像拉取服务承担，不把密钥放进用户代码。当前使用 OpenSandbox 1.3.1 的 server proxy 兼容路径，SDK 已提示此路径进入维护模式。正式接入时应验证集群版本、网络策略、权限隔离、资源限制和 ingress。没有随包安装 OpenSandbox 服务端。
+同一会话在相同语言和网络权限下复用工作区，默认申请 1 CPU、1 GiB，每条命令最多 180 秒。空闲 90 秒请求暂停，保留上限默认 30 分钟。镜像需预装 sh、base64、mkdir、touch 和对应解释器或 JDK、Maven，并允许写入 /workspace/agentops。PyPI 仅装二进制轮子，npm 禁止安装脚本，Maven 使用内网镜像。私库认证由内网只读代理及镜像拉取服务承担，不把密钥放进用户代码。当前使用 OpenSandbox 1.3.1 的 server proxy 兼容路径，SDK 已提示此路径进入维护模式。正式接入时应验证集群版本、网络策略、权限隔离、资源限制和 ingress。没有随包安装 OpenSandbox 服务端。
 
 ## 四个组件的启用和核验
 

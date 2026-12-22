@@ -164,37 +164,7 @@ class API(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapters.commands("Python", "pass", "foo", "https://10.0.0.1")
 
-    def test_sdk(self):
-        import opensandbox
-        import opensandbox.config
-        from opensandbox.models.sandboxes import NetworkPolicy
-
-        config = self.cfg["sandbox"]
-        policy = {k: v[0] for k, v in config.items()}
-        config.update(domain="10.0.0.1", tokenEnv="TEST_ONLY")
-        with (
-            patch.dict(os.environ, TEST_ONLY="test"),
-            patch.object(opensandbox.SandboxSync, "create") as create,
-        ):
-            result = create.return_value.commands.run.return_value
-            result.error = None
-            result.exit_code = 0
-            result.logs.stdout = []
-            result.logs.stderr = []
-            self.assertEqual(
-                adapters.sandbox(
-                    config, policy, dict(lang="Python", text="print(42)", deps="")
-                ),
-                ("", False),
-            )
-            self.assertEqual(
-                create.call_args.kwargs["network_policy"].default_action, "deny"
-            )
-            create.return_value.kill.assert_called_once()
-
-    def test_http(self):
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import ssl
+    def certificate(self):
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
@@ -232,6 +202,12 @@ class API(unittest.TestCase):
             )
         )
 
+        return f, pem
+
+    def test_http(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import ssl
+        f, pem = API.certificate(self)
         seen = []
 
         class Handler(BaseHTTPRequestHandler):

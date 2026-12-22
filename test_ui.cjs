@@ -8,10 +8,12 @@ async function check(role){
  let context=vm.createContext({document:{querySelector:el,body:{classList:{remove(){}}}},window:{},location:{pathname:role?'/admin':'/user'},sessionStorage:{clear(){}},clearTimeout,fetch:async()=>({ok:true,json:async()=>state})})
  vm.runInContext(fs.readFileSync('static/gallery.js','utf8'),context)
  vm.runInContext(fs.readFileSync('static/console.js','utf8'),context)
+ vm.runInContext(fs.readFileSync('static/office.js','utf8'),context)
  vm.runInContext(fs.readFileSync('static/app.js','utf8'),context)
  await context.go('首页')
  const names=Array.from(nodes.nav.innerHTML.matchAll(/onclick="go\('([^']+)'\)"/g),m=>m[1])
  assert(names.includes('代码沙箱'))
+ assert(names.includes('办公文档'))
  assert.equal(names.includes('沙箱制品源'),!!role)
  assert(!names.includes('AgentTeams'))
  assert.equal(names.includes('策略管理'),!!role)
@@ -24,23 +26,72 @@ async function check(role){
   assert(nodes.main.innerHTML.length>10,name)
   for(const btn of nodes.main.innerHTML.matchAll(/onclick="([^"]*)"/g))new Function(btn[1])
  }
+ await context.go('代码沙箱')
+ assert(nodes.main.innerHTML.includes('工作区管理'))
+ const originalFetch=context.fetch
+ const item={wid:'abc123',sid:'sid',u:state.u,lang:'Python',name:'<test>',state:'paused',last_use:1,expires:2}
+ context.confirm=()=>true
+ context.fetch=async(path,opts)=>{
+   if(path==='/api/sandboxes/release'){
+     assert.equal(JSON.parse(opts.body).wid,item.wid)
+     item.state='purge'
+   }else assert.equal(path,'/api/sandboxes')
+   return {ok:true,json:async()=>[item]}
+ }
+ await context.showSandboxes()
+ assert(nodes.dialog.innerHTML.includes('已暂停'))
+ assert(!nodes.dialog.innerHTML.includes('<test>'))
+ await context.releaseSandbox(item.wid)
+ assert(nodes.dialog.innerHTML.includes('等待回收'))
+ context.fetch=originalFetch
  await context.go('应用广场')
  const results=nodes['#gResults']
- assert.equal(results.innerHTML.match(/class="g-card"/g).length,20)
+ const templates=role ? [
+  [1,'SQL','智能问数助手','订单表','只读 SQL']
+ ] : [
+  [0,'故障 工单','装备维修保障智能体','空压机','复验项目'],
+  [1,'超时','流程运营管控智能体','采购审批','剩余时间'],
+  [2,'mbse 追溯','MBSE需求管理智能体','REQ-01','验证方法'],
+  [3,'会议纪要','日常办公智能体','项目例会','负责人']
+ ]
+ const count=()=>Array.from(results.innerHTML.matchAll(/class="g-card"/g)).length
+ assert.equal(count(),role?20:4)
+ for(const [index,query,name,sample,rule] of templates){
+  await context.go('应用广场')
+  nodes['#gSearch'].value=query
+  nodes['#gSearch'].oninput()
+  assert.equal(count(),1)
+  assert(results.innerHTML.includes('openTemplate('+index+')'))
+  assert(results.innerHTML.includes(name))
+  context.openTemplate(index)
+  const detail=nodes.main.innerHTML
+  el('#gName').value=detail.match(/id="gName"[^>]*value="([^"]+)"/)[1]
+  const prompt=detail.match(/id="gPrompt"[^>]*>([^<]+)<\/textarea>/)[1]
+  const example=detail.match(/id="gExample"[^>]*>([^<]+)<\/textarea>/)[1]
+  assert.equal(el('#gName').value,name)
+  assert(prompt.includes(rule))
+  assert(example.includes(sample))
+  el('#gPrompt').value=prompt+'（编辑）'
+  el('#gExample').value=example+'（补充）'
+  nodes['#gCode'].onclick()
+  assert(nodes.dialog.innerHTML.includes(rule))
+  await nodes['#gSave'].onclick()
+  assert.equal(state.docs.at(-1).name,name)
+  assert.equal(state.docs.at(-1).body,prompt+'（编辑）')
+  await nodes['#gTest'].onclick()
+  assert.equal(nodes['#kind'].value,'模型')
+  assert.equal(nodes['#text'].value,prompt+'（编辑）\n'+example+'（补充）')
+ }
+ if(role){
+  context.location.pathname='/user'
+  await context.go('应用广场')
+  assert.equal(count(),4)
+  assert(results.innerHTML.includes('MBSE需求管理智能体'))
+ }
  nodes['#gSearch'].value='SQL'
  nodes['#gSearch'].oninput()
- assert.equal(results.innerHTML.match(/class="g-card"/g).length,1)
- context.openTemplate(1)
- el('#gName').value='问数'
- el('#gPrompt').value='只读 SQL'
- el('#gExample').value='订单'
- nodes['#gCode'].onclick()
- assert(nodes.dialog.innerHTML.includes('只读 SQL'))
- await nodes['#gSave'].onclick()
- assert.equal(state.docs[0].name,'问数')
- await nodes['#gTest'].onclick()
- assert.equal(nodes['#kind'].value,'模型')
- assert.equal(nodes['#text'].value,'只读 SQL\n订单')
+ assert.equal(count(),0)
+ assert(results.innerHTML.includes('没有匹配的模板'))
  console.log(role?'管理员':'用户',names.length,'个导航页面渲染通过')
 }
 check(0).then(()=>check(1))

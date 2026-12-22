@@ -60,6 +60,7 @@ window.onunhandledrejection = (e) => {
   notify(e.reason.message);
 };
 function login() {
+  if(typeof Office!=="undefined") Office.leave();
   clearTimeout(timer);
   sessionStorage.clear();
   modal.close();
@@ -108,6 +109,7 @@ function cards(o) {
   );
 }
 async function go(s) {
+  if(page==="办公文档" && typeof Office!=="undefined" && !Office.leave(true)) return;
   modal.close();
   data = await api("state");
   admin = data.admin && location.pathname != "/user";
@@ -121,7 +123,7 @@ async function go(s) {
   $("header").innerHTML =
     `<div><button onclick="document.body.classList.toggle('fold')">☰</button><strong><span class=accent>◢</span> AgentOps</strong><span class=role>${admin ? "管理端" : "用户端"}</span>${data.admin ? btn(admin ? "进入用户端" : "进入管理端", "location.href='/" + (admin ? "user" : "admin") + "'") : ""}<div class=grow></div><span class=wide>${esc(data.t)}　/　${esc(data.u)}</span>${btn("退出", "login()")}</div>`;
   let groups = {
-    "": ["首页", "代码沙箱", "应用广场", "我的任务"],
+    "": ["首页", "办公文档", "代码沙箱", "应用广场", "我的任务"],
     个人工作区: [
       "Harness",
       "智能体",
@@ -137,7 +139,7 @@ async function go(s) {
   };
   if (admin)
     groups = {
-      "": ["租户总览", "首页", "代码沙箱", "应用广场", "我的任务"],
+      "": ["租户总览", "首页", "办公文档", "代码沙箱", "应用广场", "我的任务"],
       管理配置: [
         "沙箱制品源",
         "AgentLoop RSI",
@@ -170,6 +172,7 @@ async function go(s) {
     title = "<h1>" + s + "</h1>",
     session = `<div class=row><span>会话</span><select onchange="sid=this.value">${d.sessions.map((x) => '<option value="' + x.id + '" ' + (x.id === sid ? "selected" : "") + ">" + esc(x.name) + " · v" + x.rev + "</option>").join("")}</select>${btn("＋ 新建会话", "createSession()")}</div>`;
   const form = `<div class=ask><textarea id=text placeholder="输入关键词查找知识库，或选择已接入的内网服务执行任务"></textarea><div class=row><select id=kind>${options(["检索", "模型", "SOP", "AgentScope", "ReMe", "MCP"])}</select><select id=task>${options(["auto", "chat", "code", "plan", "review"])}</select><select id=skill><option value="">不附加技能</option>${options(d.docs.filter((x) => x.kind === "技能").map((x) => x.name))}</select><label><input type=checkbox id=complex>复杂任务</label><label><input type=checkbox id=cache>精确缓存</label><label><input type=checkbox id=remember>将本次模型回复存入记忆库</label><div class=grow></div>${btn("运行 →", "run()", "blue")}</div></div>`;
+  if (s === "办公文档") return Office.start();
   if (s === "Harness") {
     body =
       session +
@@ -202,12 +205,13 @@ async function go(s) {
       goBtn("沙箱制品源") +
       goBtn("代码沙箱");
   } else if (s === "首页") {
-    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${btn("添加为夜间任务", "run(true)") + goBtn("应用广场") + goBtn("代码沙箱")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
+    main.innerHTML = `<div class=dots><div class=notice>当前租户　${esc(d.t)}　·　已配置 ${d.services.length} 项服务　·　策略 v${d.rev}　 ${admin ? goBtn("沙箱制品源", "link") : ""}</div><div class=home><h1 class=center><span class=accent>AgentOps</span>　智能体工作台</h1>${session + form}<div class=row>${btn("添加为夜间任务", "run(true)") + goBtn("应用广场") + goBtn("办公文档") + goBtn("代码沙箱")}</div><h2 class=updates>最近任务</h2>${jobs(d.jobs.filter((x) => x.u === d.u).slice(0, 5))}</div></div>`;
     return;
   } else if (s === "代码沙箱") {
+    title += btn("工作区管理", "showSandboxes()", "link");
     body =
       session +
-      `<div class=row><select id=lang onchange="editCode()">${options(["Python", "Node.js", "Java"])}</select><input class=grow id=deps placeholder="依赖用空格分隔，如 requests==2.32.5">${btn("内网模型写代码", "writeCode()") + btn("下载", "downloadCode()") + btn("保存草稿", "draft()") + btn("运行代码", "run(false,'代码')", "blue")}</div><div id=editor></div><p>依赖格式为 包名==版本、包名@版本 或 group:artifact:版本。每次运行创建独立 OpenSandbox，沿用会话锁定的制品源策略。</p>`;
+      `<div class=row><select id=lang onchange="editCode()">${options(["Python", "Node.js", "Java"])}</select><input class=grow id=deps placeholder="依赖用空格分隔，如 requests==2.32.5">${btn("内网模型写代码", "writeCode()") + btn("下载", "downloadCode()") + btn("保存草稿", "draft()") + btn("运行代码", "run(false,'代码')", "blue")}</div><div id=editor></div><p>依赖格式为 包名==版本、包名@版本 或 group:artifact:版本。同一会话、语言和网络权限可复用工作区，保留临时文件和已安装依赖。新会话从空白环境开始。请及时导出重要文件。</p>`;
   } else if (s === "应用广场") {
     return showGallery();
   } else if (kinds.includes(s)) {
@@ -414,7 +418,11 @@ async function detail(id) {
       id +
       "　" +
       date(x.created) +
-      "</small><pre>" +
+      "</small>" +
+      (x.workspace_mode ? "<p>AgentScope 工作区 · " + esc({
+        created: "新建", reused: "复用", restored: "已恢复连接",
+        recreated: "原沙箱已失效，已新建工作区，原临时文件可能丢失"
+      }[x.workspace_mode]) + "</p>" : "") + "<pre>" +
       esc(formatResult(x.output || "等待输出")) +
       "</pre>" +
       (j.kind==="RSI"&&x.status==="done"&&admin?'<p>本地提交完成，远端结果请查询</p>'+btn('查询 AgentLoop 进度','checkRemote()','blue')+'<pre id=remote></pre>':'')+
@@ -698,3 +706,23 @@ function estimate(rate) {
 if (sessionStorage.token)
   go(location.pathname === "/admin" ? "租户总览" : "首页");
 else login();
+
+async function showSandboxes() {
+  const rows = await api("sandboxes");
+  const states = {idle:"空闲", paused:"已暂停", running:"执行中", purge:"等待回收"};
+  popup("<h2>AgentScope 工作区</h2>" +
+    "<p>这里只显示平台记录。空闲后自动暂停，保留期结束后回收。集群可能提前释放临时文件。</p>" +
+    btn("刷新", "showSandboxes()", "link") +
+    table("会话 用户 语言 状态 最近使用 计划回收 操作", rows.filter(x=>admin || x.u===data.u).map(x=>[
+      esc(x.name || x.sid.slice(0,8)) + " · " + esc(x.wid.slice(0,8)), esc(x.u), esc(x.lang),
+      esc(states[x.state]) + (x.retries ? " · 重试 " + esc(x.retries) : ""),
+      date(x.last_use), x.state==="purge" ? "尽快" : date(x.expires),
+      ["idle","paused"].includes(x.state) ?
+        btn("释放", "releaseSandbox('" + x.wid + "')", "link") : "—"
+    ])));
+}
+async function releaseSandbox(wid) {
+  if (!confirm("释放工作区将永久删除其中的临时文件和依赖。确认继续？")) return;
+  await api("sandboxes/release", {wid});
+  await showSandboxes();
+}

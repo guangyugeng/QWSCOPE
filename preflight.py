@@ -9,6 +9,8 @@ enforce()
 p = profiles(sys.argv[1])
 if not p:
     sys.exit("租户尚未登记任何服务")
+if os.getenv("OFFICE_ISOLATION") == "opensandbox" and "sandbox" not in p:
+    sys.exit("已要求远程办公，缺少 sandbox 配置")
 failed = False
 for key, v in p.items():
     try:
@@ -17,7 +19,14 @@ for key, v in p.items():
         if v.get("ca") and not os.path.isfile(v["ca"]):
             raise FileNotFoundError()
         if key == "sandbox":
-            endpoint("https://" + v["domain"])
+            from sandbox_runtime import settings
+            settings(v)
+            if "officeImage" in v or os.getenv("OFFICE_ISOLATION") == "opensandbox":
+                from office_workspace import validate
+                validate(v)
+            if not any(v.get(x) for x in ("PyPI", "npm", "Maven", "OCI")) and v.get("officeImage"):
+                print("远程办公工作区配置预检通过，尚未发起业务请求")
+                continue
             for name in ("PyPI", "npm", "Maven", "OCI"):
                 if not v[name]:
                     raise ValueError(name)

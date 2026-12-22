@@ -29,3 +29,20 @@
 .g-detail label,.g-detail input,.g-detail textarea{display:block;width:100%;margin:7px 0 14px}
 .g-detail textarea{resize:vertical;min-height:78px}
 @media(max-width:860px){.g-list,.g-hero{grid-template-columns:1fr}.gallery h2 small{display:block;margin:4px 0}.g-hero .ga{grid-row:1}.ga-label{left:4%}.ga-label+.ga-label{left:8%}}
+
+/* User gallery */
+.g-user{max-width:1120px}
+.g-user h2{margin:30px 0 16px}
+.g-user .g-card{padding:22px;display:grid;grid-template-columns:auto 1fr;align-items:start;gap:18px}
+.g-user .g-copy{padding:0;min-height:0;gap:9px}
+.g-user .g-copy strong{font-size:18px;font-weight:600}
+.g-user .g-copy small{background:transparent;color:#53637a;padding:0}
+.g-symbol{display:grid;place-items:center;width:64px;aspect-ratio:1;border-radius:18px;color:hsl(var(--h) 76% 40%);background:linear-gradient(135deg,hsl(var(--h) 98% 97%),hsl(var(--h) 95% 89%))}
+.g-symbol svg{width:58%}
+.g-hero .g-symbol{width:120px;justify-self:center;border-radius:28px}
+@media(max-width:560px){
+  .g-user .g-card{padding:16px;gap:12px}
+  .g-user .g-copy strong{font-size:16px}
+  .g-symbol{width:42px;border-radius:12px}
+}
+@media(max-width:860px){.g-hero .g-symbol{grid-row:1;width:80px;border-radius:20px}}

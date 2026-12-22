@@ -1,7 +1,7 @@
 """Only deployment-owned profiles select endpoints and credentials."""
 
 import base64, json, os, re, shlex, ssl
-from datetime import timedelta
+import hashlib
 from urllib.parse import urlsplit
 from pathlib import Path
 import httpx
@@ -52,10 +52,12 @@ def generate(cfg, alias, prompt):
             model=model,
             messages=[dict(role="user", content=prompt)],
             temperature=0,
-            max_tokens=2048,
+            max_tokens=cfg.get("_cap", 2048),
         ),
     )
-    return result["choices"][0]["message"]["content"], result.get("usage", {}).get(
+    if "_usage" in cfg and isinstance(result.get("usage"), dict):
+        cfg["_usage"].update(result["usage"])
+    return result["choices"][0]["message"]["content"], (result.get("usage") or {}).get(
         "total_tokens"
     )
 
@@ -76,17 +78,32 @@ def commands(lang, code, packages, source):
     deps = packages.split()
     if len(deps) > 15:
         raise ValueError("deps")
-    cmds = ["set -eu", 'cd "$(mktemp -d)"']
+    # Keep user files across turns, but never mix package sets. The marker
+    # is written only after installation and lives inside this sandbox.
+    key = hashlib.sha256(json.dumps([source, lang, deps]).encode()).hexdigest()
+    cmds = [
+        "set -eu", "umask 077", "mkdir -p /workspace/agentops/files",
+        "cd /workspace/agentops/files",
+        f"envdir=/workspace/agentops/env-{key}",
+    ]
+    if deps:
+        cmds += ['mkdir -p "$envdir"', 'if [ ! -f "$envdir/.ready" ]; then', 'cd "$envdir"']
+
+    def finish_install():
+        cmds.extend(['touch "$envdir/.ready"', "cd /workspace/agentops/files", "fi"])
+
     if lang == "Python":
         if not all(re.fullmatch(r"[\w][\w.-]*==[0-9][\w.-]*", d) for d in deps):
             raise ValueError("pin packages")
         if deps:
             cmds += [
-                "python -m pip --isolated install --disable-pip-version-check --only-binary=:all: -i "
+                "python -m pip --isolated install --disable-pip-version-check --only-binary=:all: --target=packages -i "
                 + source
                 + " "
                 + shlex.join(deps)
             ]
+            finish_install()
+            cmds.append('export PYTHONPATH="$envdir/packages"')
         cmds += [put("main.py", code), "python main.py"]
     elif lang == "Node.js":
         if not all(
@@ -100,6 +117,8 @@ def commands(lang, code, packages, source):
                 + " "
                 + shlex.join(deps)
             ]
+            finish_install()
+            cmds.append('export NODE_PATH="$envdir/node_modules"')
         cmds += [put("main.js", code), "node main.js"]
     elif lang == "Java":
         xml = ""
@@ -123,13 +142,14 @@ def commands(lang, code, packages, source):
                 ),
                 "mvn -B -s settings.xml dependency:copy-dependencies",
             ]
-        cmds += [put("Main.java", code), "java -cp 'target/dependency/*' Main.java"]
+            finish_install()
+        cmds += [put("Main.java", code), 'java -cp "$envdir/target/dependency/*" Main.java']
     else:
         raise ValueError("language")
     return "\n".join(cmds)
 
 
-def sandbox(cfg, policy, task):
+def sandbox(cfg, policy, task, *, runtime, identity):
 
     endpoint("https://" + cfg["domain"])
     check_sources(cfg, policy)
@@ -143,53 +163,9 @@ def sandbox(cfg, policy, task):
     ):
         raise PermissionError()
     script = commands(lang, task["text"], task["deps"], source)
-    transport = httpx.HTTPTransport(
-        verify=ssl.create_default_context(cafile=cfg.get("ca")), trust_env=False
+    return runtime.submit(
+        cfg, image, identity, lang, source, bool(task["deps"].strip()), script
     )
-    with transport:
-        return _run_box(transport, cfg, image, task, source, script)
-
-
-def _run_box(transport, cfg, image, task, source, script):
-    from opensandbox import SandboxSync
-    from opensandbox.config import ConnectionConfigSync
-    from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
-
-    config = ConnectionConfigSync(
-        domain=cfg["domain"],
-        protocol="https",
-        use_server_proxy=True,
-        disable_metrics=True,
-        enable_tracing=False,
-        follow_redirects=False,
-        transport=transport,
-        api_key=os.environ[cfg["tokenEnv"]],
-    )
-    rules = (
-        [NetworkRule(action="allow", target=urlsplit(source).hostname)]
-        if task["deps"].strip()
-        else []
-    )
-    box = SandboxSync.create(
-        image,
-        connection_config=config,
-        resource={"cpu": "1", "memory": "1Gi"},
-        timeout=timedelta(minutes=3),
-        network_policy=NetworkPolicy(defaultAction="deny", egress=rules),
-    )
-    try:
-        result = box.commands.run(script)
-        data = (
-            "\n".join(x.text for x in [*result.logs.stdout, *result.logs.stderr])
-            .replace(source, "[内网制品源]")
-            .replace(urlsplit(source).hostname, "[内网代理]")[:16000]
-        )
-        return data, bool(result.error or getattr(result, "exit_code", 0))
-    finally:
-        try:
-            box.kill()
-        finally:
-            box.close()
 
 
 async def scope_reply(cfg, alias, prompt):
@@ -210,6 +186,8 @@ async def scope_reply(cfg, alias, prompt):
         model = OpenAIChatModel(
             credential=OpenAICredential(api_key=token, base_url=cfg["url"]),
             model=cfg["models"][alias],
+            parameters=OpenAIChatModel.Parameters(max_tokens=cfg["_cap"])
+            if cfg.get("_enforce") else None,
             stream=False,
             max_retries=0,
             client_kwargs=dict(http_client=client, max_retries=0, timeout=90),
@@ -222,6 +200,12 @@ async def scope_reply(cfg, alias, prompt):
         )
         answer = await agent.reply(UserMsg("user", prompt))
         usage = answer.usage
+        if usage and "_usage" in cfg:
+            cfg["_usage"].update(
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_input_tokens=usage.cache_input_tokens,
+                cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            )
         return answer.get_text_content(), (
             usage.input_tokens + usage.output_tokens if usage else None
         )
