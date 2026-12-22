@@ -52,10 +52,12 @@ def generate(cfg, alias, prompt):
             model=model,
             messages=[dict(role="user", content=prompt)],
             temperature=0,
-            max_tokens=2048,
+            max_tokens=cfg.get("_cap", 2048),
         ),
     )
-    return result["choices"][0]["message"]["content"], result.get("usage", {}).get(
+    if "_usage" in cfg and isinstance(result.get("usage"), dict):
+        cfg["_usage"].update(result["usage"])
+    return result["choices"][0]["message"]["content"], (result.get("usage") or {}).get(
         "total_tokens"
     )
 
@@ -210,6 +212,8 @@ async def scope_reply(cfg, alias, prompt):
         model = OpenAIChatModel(
             credential=OpenAICredential(api_key=token, base_url=cfg["url"]),
             model=cfg["models"][alias],
+            parameters=OpenAIChatModel.Parameters(max_tokens=cfg["_cap"])
+            if cfg.get("_enforce") else None,
             stream=False,
             max_retries=0,
             client_kwargs=dict(http_client=client, max_retries=0, timeout=90),
@@ -222,6 +226,12 @@ async def scope_reply(cfg, alias, prompt):
         )
         answer = await agent.reply(UserMsg("user", prompt))
         usage = answer.usage
+        if usage and "_usage" in cfg:
+            cfg["_usage"].update(
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_input_tokens=usage.cache_input_tokens,
+                cache_creation_input_tokens=usage.cache_creation_input_tokens,
+            )
         return answer.get_text_content(), (
             usage.input_tokens + usage.output_tokens if usage else None
         )

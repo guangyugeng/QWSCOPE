@@ -191,8 +191,26 @@ def overview(c,t,u,admin,hours):
       from jobs where t=? and (u=? or ?) and created>=? order by created desc""",(t,u,admin,start)).fetchall()
     rates=dict(c.execute("select model,rate from tariffs where t=?",(t,)))
     groups=defaultdict(list)
+    # Keep member observations unchanged. In the admin bill, split completed
+    # multi-model jobs by their measured calls. No external reports or double billing.
+    usage = defaultdict(list)
+    if admin:
+        for item in c.execute("""select g.task, g.model, sum(g.total) tokens,
+                         max(g.state='missing') missing
+                  from tg_calls g join jobs j on g.tenant=j.t and g.task=j.id
+                  where g.tenant=? and g.source='local' and j.created>=?
+                    and j.status in ('done','error','unknown')
+                    and g.state in ('ok','missing','error','cached')
+                  group by g.task, g.model""", (t,start)):
+            usage[item["task"]].append(item)
     for row in rows:
-        groups[row["model"] or "未分配",row["kind"]].append(row)
+        if row["id"] in usage:
+            for call in usage[row["id"]]:
+                groups[call["model"],row["kind"]].append(
+                    dict(row, used=call["tokens"] if call["tokens"] or not call["missing"] else None)
+                )
+        else:
+            groups[row["model"] or "未分配",row["kind"]].append(row)
     costs=[]
     for (model,kind),items in groups.items():
         s=stats(items)
