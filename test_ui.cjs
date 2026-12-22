@@ -4,8 +4,8 @@ async function check(role){
  const nodes={}
  const el=id=>nodes[id]??={close(){},focus(){},showModal(){},isConnected:true,insertAdjacentHTML(){},dataset:{},selectedIndex:0,innerHTML:""}
  const state={admin:role,t:'demo',u:'tester',totals:{},sessions:[{id:'sid',name:'x',rev:0}],policy:{start:22,end:6,load:70,limit:3},options:{PyPI:[],npm:[],Maven:[],OCI:[]},models:[],services:[],timers:[],members:[],audit:[],docs:[],jobs:[]}
- Object.assign(state,{schema:{},runs:[],records:[],summary:{},recent:[],alerts:[],costs:[],rates:{}})
- let context=vm.createContext({document:{querySelector:el,body:{classList:{remove(){}}}},window:{},location:{pathname:role?'/admin':'/user'},sessionStorage:{clear(){}},clearTimeout,fetch:async()=>({ok:true,json:async()=>state})})
+ Object.assign(state,{items:[],before:"",schema:{},runs:[],records:[],summary:{},recent:[],alerts:[],costs:[],rates:{}})
+ let context=vm.createContext({document:{querySelector:el,body:{classList:{remove(){}}}},window:{},location:{pathname:role?'/admin':'/user'},sessionStorage:{clear(){}},AbortController,setTimeout,clearTimeout,fetch:async()=>({ok:true,json:async()=>state})})
  vm.runInContext(fs.readFileSync('static/gallery.js','utf8'),context)
  vm.runInContext(fs.readFileSync('static/console.js','utf8'),context)
  vm.runInContext(fs.readFileSync('static/app.js','utf8'),context)
@@ -22,6 +22,7 @@ async function check(role){
   nodes.main.innerHTML=''
   await context.go(name)
   assert(nodes.main.innerHTML.length>10,name)
+  if(name==='我的任务')assert(nodes['#sessionJobs'].innerHTML.includes('提交时间'))
   for(const btn of nodes.main.innerHTML.matchAll(/onclick="([^"]*)"/g))new Function(btn[1])
  }
  await context.go('应用广场')

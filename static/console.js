@@ -92,6 +92,7 @@ const workspace = (() => {
     form.onsubmit=async e=>{
       e.preventDefault();
       const button=form.querySelector("button");
+      if(button.disabled)return;
       button.disabled=true;
       try{await fn()}catch(err){form.querySelector('[role=alert]').textContent=err.message}
       finally{button.disabled=false}
@@ -106,7 +107,7 @@ const workspace = (() => {
       '<p role="alert"></p><button class="blue">'+(tool?"调用工具":code?"在沙箱执行":"提交任务")+'</button></form>');
     submit(async()=>{
       sid=val("cfSid");
-      const result=await call("launch",{id,sid,text:val("cfText"),tool:val("cfTool"),arguments:tool?JSON.parse(val("cfText")):{}});
+      const result=await sendSubmission("console/launch",{id,sid,text:val("cfText"),tool:val("cfTool"),arguments:tool?JSON.parse(val("cfText")):{}});
       await go(page);
       notify("任务已提交 · "+result.id.slice(0,8));
     });

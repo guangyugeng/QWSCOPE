@@ -5,6 +5,47 @@ import server as s, adapters, offline
 from pathlib import Path
 
 
+def loopback_certificate(directory):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import ipaddress
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name(
+        [x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "localhost")]
+    )
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    f = Path(directory) / "tls.crt"
+    f.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    pem = Path(directory) / "tls.key"
+    pem.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+
+    return f, pem
+
+
 class API(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
@@ -195,43 +236,7 @@ class API(unittest.TestCase):
     def test_http(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import ssl
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-        import ipaddress
-
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        name = x509.Name(
-            [x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "localhost")]
-        )
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(key.public_key())
-            .serial_number(1)
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=1))
-            .add_extension(
-                x509.SubjectAlternativeName(
-                    [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
-                ),
-                False,
-            )
-            .sign(key, hashes.SHA256())
-        )
-        f = Path(self.d.name) / "tls.crt"
-        f.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        pem = Path(self.d.name) / "tls.key"
-        pem.write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            )
-        )
-
+        f, pem = loopback_certificate(self.d.name)
         seen = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -358,6 +363,14 @@ class API(unittest.TestCase):
             try:
                 self.assertIn(j["id"], seen[0])
                 self.assertIn(response["id"], seen[1])
+                before = len(seen)
+                for attempt in (1, 0):
+                    item = self.execute("模型", "独立问题", context_mode="single", cache=True)
+                    self.assertEqual(item["status"], "done")
+                    self.assertEqual(item["usage"]["attempts"], attempt)
+                    self.assertEqual(item["saved"], 13 * (1 - attempt))
+                    self.assertEqual(item["output"].strip(), "internal")
+                self.assertEqual(len(seen) - before, 1)
                 j = self.execute("MCP", text='{"name":"hello"}')
                 self.assertEqual(j["output"], "tool-response", j)
                 self.assertEqual(

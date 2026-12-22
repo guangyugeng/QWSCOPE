@@ -1,7 +1,10 @@
 import os, time, json, secrets, sqlite3, asyncio, re, hashlib
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+from user_context import MODEL_KINDS, top_matches, local_context, model_prefix
 from contextlib import contextmanager, asynccontextmanager
+from httpx import TimeoutException
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -52,6 +55,17 @@ def init():
         create table if not exists spans(id text,layer text,start real,ms real,status text,note text);
         create table if not exists timers(id text primary key,t text,u text,sid text,body text,last text);
         create table if not exists cache(t text,u text,sid text,hash text,answer text,tokens int,expires real,primary key(t,u,sid,hash));
+        create index if not exists docs_scope on docs(t,u,kind);
+        create index if not exists history_scope on jobs(t,u,sid,status,created);
+        create index if not exists job_spans on spans(id,start);
+        create index if not exists expiry on cache(expires);
+        create table if not exists submission_receipts(
+            t text, u text, request_key text, fingerprint text not null, resource text not null,
+            primary key(t,u,request_key)) without rowid;
+        create index if not exists member_jobs on jobs(t,u,sid,created desc,id desc);
+        create index if not exists member_recent on jobs(t,u,created desc);
+        create table if not exists model_usage(
+            job text primary key, attempts integer, hits integer, input_bytes integer);
         create table if not exists reviews(id text primary key,reviewer text,verdict text,note text,at real);
         create table if not exists audit(t text,u text,action text,at real);
         """)
@@ -123,11 +137,49 @@ class Job(BaseModel):
     complex: bool = False
     nightly: bool = False
     cache: bool = False
+    context_mode: Literal["conversation", "single"] = "conversation"
     skill: str = ""
     method: str = "exact_match"
     remember: bool = False
     rounds: int = Field(default=1, ge=1, le=3)
     expected: str = Field(default="", max_length=2000)
+
+
+def submit_once(c, t, u, request, body, create):
+    """Caller holds BEGIN IMMEDIATE. The receipt commits together with its job."""
+    key = request.headers.get("Idempotency-Key")
+    if key is None:
+        return create()
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", key):
+        raise HTTPException(422, "提交编号格式无效")
+    fingerprint = digest(dump([request.url.path, body]))
+    identity = (t, u, key)
+    receipt = c.execute(
+        "select fingerprint,resource from submission_receipts where t=? and u=? and request_key=?",
+        identity,
+    ).fetchone()
+    if receipt:
+        if receipt["fingerprint"] != fingerprint:
+            raise HTTPException(409, "提交编号已用于其他请求，请核对任务记录")
+        if body.get("nightly") and request.url.path == "/api/jobs" and not c.execute(
+            "select 1 from timers where t=? and u=? and id=?", (t, u, receipt["resource"])
+        ).fetchone():
+            raise HTTPException(409, "该定时任务已取消，未重新创建")
+        return {"id": receipt["resource"], "replayed": True}
+    result = create()
+    c.execute(
+        "insert into submission_receipts values(?,?,?,?,?)",
+        (*identity, fingerprint, result["id"]),
+    )
+    return result
+
+
+def sop_steps(text):
+    # Preserve indentation inside real instructions, skip separator lines.
+    steps = [line for line in text.splitlines() if line.strip()]
+    if not 1 <= len(steps) <= 10:
+        raise HTTPException(422, "SOP 需要 1 至 10 个非空步骤，请按行拆分")
+    return steps
 
 
 def submit(c, t, u, j):
@@ -163,7 +215,9 @@ def submit(c, t, u, j):
         ).fetchone()[0]
         >= 30
     ):
-        raise HTTPException(429, "队列已满")
+        raise HTTPException(429, "队列已满，未创建任务。请等待任务完成或取消排队后再提交")
+    if j.kind == "SOP":
+        sop_steps(j.text)
     console_ops.guard(c,t,u,j.kind,j.text,profiles(t),True)
     k = uid()
     c.execute(
@@ -204,6 +258,38 @@ def span(k, layer):
                 )
 
 
+def valid_usage(value):
+    # Leave space for summing multiple steps and jobs in SQLite integer columns.
+    return type(value) == int and 0 <= value <= 2**31 - 1
+
+
+class InvalidModelReply(ValueError):
+    """No usable reply was returned by the gateway."""
+
+
+def job_error(layer, exc):
+    """Provide a next action without exposing upstream payloads or addresses."""
+    if isinstance(exc, InvalidModelReply):
+        advice = "模型未返回有效正文，未写入缓存。请先核对网关记录及用量，再决定是否重试。"
+    elif isinstance(exc, (TimeoutError, TimeoutException)):
+        advice = "调用超时，远端可能已执行。请先核对运行记录，避免重复消耗。"
+    elif layer == "Gateway" and isinstance(exc, KeyError):
+        advice = "内网模型配置不完整，请联系管理员核对网关和模型映射。"
+    elif layer == "Gateway" and isinstance(exc, LookupError):
+        advice = "无符合条件的模型，请检查已启用的模型、任务类型及上下文长度。"
+    elif layer == "Memory.Write":
+        advice = "已生成回复，但记忆写入失败。请先保存结果，避免再次推理。"
+    else:
+        advice = {
+            "Model": "请核对网关记录和内网连接，确认是否已有结果后再重试。",
+            "Sandbox": "请检查代码、依赖和沙箱服务。先核对执行结果，再决定是否重新运行。",
+            "Tool": "请核对工具参数、调用权限及服务端执行记录。",
+            "OpenJudge": "请检查实际输出、参考答案和评分方式。",
+            "Evaluation": "请检查参考答案、样本格式和评测配置。",
+        }.get(layer, "请检查服务配置、输入格式及内网连接。")
+    return f"{layer} · {type(exc).__name__} · {advice}"
+
+
 def execute(r):
     k, t, u, s = r["id"], r["t"], r["u"], r["sid"]
     j = json.loads(r["body"])
@@ -235,6 +321,7 @@ def execute(r):
         )
     text = j["text"]
     used = saved = 0
+    attempts = hits = input_bytes = 0
     model = ""
     out = ""
     status = "done"
@@ -261,13 +348,7 @@ def execute(r):
 
             def docs(kind):
                 with db() as c:
-                    return [
-                        dict(x)
-                        for x in c.execute(
-                            "select name,body from docs where t=? and u=? and kind=? order by rowid desc",
-                            (t, u, kind),
-                        )
-                    ]
+                    return [dict(row) for row in local_context(c, t, u, kind)]
 
             if mode in ["批量评测", "提示词优化", "本地迭代"]:
                 layer = "Evaluation"
@@ -461,73 +542,48 @@ def execute(r):
                     out = dump(
                         dict(engine="ReMe BM25", matches=recall(docs("记忆库"), text))
                     )
-            else:
-                layer = "Memory"
-                with span(k, layer) as memspan:
-                    memory = recall(docs("记忆库"), text, 5)
-                    memspan.set_attribute("memory.engine", "ReMe BM25")
-                    memspan.set_attribute("memory.hits", len(memory))
-                layer = "Knowledge"
+            elif mode == "评测":
+                layer = "Evaluation"
                 with span(k, layer):
-                    words = set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", text.lower()))
-
-                    def score(x):
-                        return sum(w in (x["name"] + x["body"]).lower() for w in words)
-
-                    matches = sorted(
-                        filter(score, docs("知识库") + memory), key=score, reverse=True
-                    )[:5]
+                    if not j["expected"]:
+                        raise ValueError()
+                    out = "通过" if text.strip() == j["expected"].strip() else "未通过"
+            else:
+                memory, matches = [], []
+                if mode not in MODEL_KINDS or j.get("context_mode") != "single":
+                    layer = "Memory"
+                    with span(k, layer) as memspan:
+                        memory = recall(docs("记忆库"), text, 5)
+                        memspan.set_attribute("memory.engine", "ReMe BM25")
+                        memspan.set_attribute("memory.hits", len(memory))
+                    layer = "Knowledge"
+                    with span(k, layer), db() as c:
+                        matches = top_matches(
+                            text, local_context(c, t, u, "知识库"),
+                            memory if mode == "检索" else (),
+                        )
                 if mode == "检索":
                     out = (
                         "\n\n".join(x["name"] + " · " + x["body"] for x in matches)
                         or "没有匹配的记录"
                     )
-                elif mode == "评测":
-                    if not j["expected"]:
-                        raise ValueError()
-                    out = "通过" if text.strip() == j["expected"].strip() else "未通过"
                 else:
                     layer = "Gateway"
                     with span(k, layer):
                         gateway = p["gateway"]
-                        skill = next(
-                            (
-                                x["body"]
-                                for x in docs("技能")
-                                if x["name"] == j["skill"]
-                            ),
-                            "",
-                        )
-                        context = dump(
-                            dict(memory=memory, knowledge=matches, skill=skill)
-                        )[:6500]
                         with db() as c:
-                            history = [
-                                (json.loads(x[0])["text"], x[1])
-                                for x in c.execute(
-                                    "select body,output from jobs where sid=? and status='done' and json_extract(body,'$.kind') in ('模型','AgentScope') order by created desc limit 4",
-                                    (s,),
-                                )
-                            ]
-                        steps = text.splitlines() if mode == "SOP" else [text]
-                        if len(steps) > 10:
-                            raise ValueError()
+                            prefix = model_prefix(c, t, u, s, j, memory, matches)
+                        steps = sop_steps(text) if mode == "SOP" else [text]
                     for step in steps:
-                        prompt = (
-                            context
-                            + "\n"
-                            + dump(history[::-1])[-4000:]
-                            + "\n"
-                            + out[-4000:]
-                            + "\n"
-                            + step
-                        )
+                        prior = out[-4000:] + "\n" if out else ""
+                        prompt = prefix + prior + step
+                        prompt_size = len(prompt.encode())
                         with span(k, layer):
                             choices = route(
                                 Task(
                                     "worker",
                                     j["task"],
-                                    len(prompt.encode()) + 2048,
+                                    prompt_size + 2048,
                                     j["complex"],
                                     True,
                                     1000,
@@ -540,32 +596,30 @@ def execute(r):
                             model = choices[0]["model"]
                         layer = "Model"
                         with span(k, layer):
-                            # Cache only context-independent, explicitly opted-in calls
-                            key = digest(
-                                dump(
-                                    [
-                                        model,
-                                        gateway["models"][model],
-                                        mode,
-                                        prompt,
-                                        rev,
-                                        gateway["url"],
-                                    ]
-                                )
-                            )
-                            with db() as c:
-                                hit = (
-                                    c.execute(
+                            # Match the complete rendered prompt within this user and session.
+                            hit = None
+                            if j["cache"]:
+                                key = digest(dump([
+                                    model, gateway["models"][model], mode,
+                                    j.get("context_mode", "conversation"), prompt,
+                                    rev, gateway["url"],
+                                ]))
+                                with db() as c:
+                                    hit = c.execute(
                                         "select answer,tokens from cache where t=? and u=? and sid=? and hash=? and expires>?",
                                         (t, u, s, key, time.time()),
                                     ).fetchone()
-                                    if j["cache"]
-                                    else None
-                                )
-                            if hit:
+                            # Older versions could cache whitespace-only replies.
+                            if (hit and isinstance(hit["answer"], str) and hit["answer"].strip()
+                                    and valid_usage(hit["tokens"])):
+                                hits += 1
                                 answer, n = hit
                                 saved += n
                             else:
+                                # Timeout after dispatch may still incur model work.
+                                previous, used = used, None
+                                attempts += 1
+                                input_bytes += prompt_size
                                 if mode == "AgentScope":
                                     with span(k, "Runtime.AgentScope"):
                                         answer, n = asyncio.run(
@@ -573,12 +627,11 @@ def execute(r):
                                         )
                                 else:
                                     answer, n = generate(gateway, model, prompt)
-                                used = (
-                                    used + n
-                                    if used is not None and type(n) == int
-                                    else None
-                                )
-                                if j["cache"] and type(n) == int:
+                                metered = valid_usage(n)
+                                used = previous + n if metered and previous is not None else None
+                                if not isinstance(answer, str) or not answer.strip():
+                                    raise InvalidModelReply()
+                                if j["cache"] and metered:
                                     with db() as c:
                                         c.execute(
                                             "insert or replace into cache values(?,?,?,?,?,?,?)",
@@ -608,14 +661,8 @@ def execute(r):
                 root.set_attribute("agentops.used_tokens", used)
     except Exception as e:
         status = "error"
-        out = (
-            out
-            + "\n"
-            + layer
-            + " · "
-            + type(e).__name__
-            + " · 请检查服务配置、输入格式及内网连接"
-        ).strip()
+        message = job_error(layer, e)
+        out = (out[:31999 - len(message)] + "\n" + message).strip()
     if (
         status == "done"
         and mode in ("本地迭代", "批量评测", "提示词优化", "ReMe")
@@ -630,10 +677,14 @@ def execute(r):
             status = "error"
             out = "输出超出可存储大小，请缩短样本"
     with db() as c:
-        c.execute(
+        updated = c.execute(
             "update jobs set status=?,output=?,updated=?,used=?,saved=?,model=? where id=? and status='running'",
             (status, str(out)[:32000], time.time(), used, saved, model, k),
         )
+        if updated.rowcount and mode in MODEL_KINDS:
+            c.execute(
+                "insert into model_usage values(?,?,?,?)", (k, attempts, hits, input_bytes)
+            )
 
 
 def tick(now=None, pressure=None):
@@ -716,7 +767,9 @@ def home():
 
 
 @app.get("/api/state")
-def state(a=Depends(auth)):
+def state(a=Depends(auth), summary: bool = False,
+          choices: Literal["all", "skills", "agents", "none"] = "all",
+          timers: bool = True):
     t, u, admin = a
     p = profiles(t)
     with db() as c:
@@ -725,6 +778,22 @@ def state(a=Depends(auth)):
             return [dict(x) for x in c.execute(sql, args)]
 
         rev, policy = cfg(c, t)
+        if summary:
+            # Keep bodies in SQLite. The two selectors only need IDs and names.
+            kinds = {"all": ("技能", "智能体"), "skills": ("技能",),
+                     "agents": ("智能体",), "none": ()}[choices]
+            documents = [doc for kind in kinds for doc in rows(
+                "select id,kind,name from docs where t=? and u=? and kind=? order by rowid desc",
+                t, u, kind)]
+            schedules = rows(
+                """select id,last,json_extract(body,'$.kind') kind,
+                          substr(json_extract(body,'$.text'),1,60) preview
+                   from timers where t=? and u=?""", t, u) if timers else []
+        else:
+            documents = rows("select * from docs where t=? and u=? order by rowid desc", t, u)
+            schedules = rows("select * from timers where t=? and u=?", t, u)
+        # Avoid the admin OR predicate so SQLite can seek straight to this member.
+        scope, params = ("t=?", (t,)) if admin else ("t=? and u=?", (t, u))
         info = dict(
             t=t,
             u=u,
@@ -739,19 +808,17 @@ def state(a=Depends(auth)):
             sessions=rows(
                 "select * from sessions where t=? and u=? order by rowid desc", t, u
             ),
-            docs=rows("select * from docs where t=? and u=? order by rowid desc", t, u),
-            timers=rows("select * from timers where t=? and u=?", t, u),
+            docs=documents,
+            timers=schedules,
             jobs=rows(
-                'select id,u,sid,status,created,model,used,saved,json_extract(body,"$.kind") kind,substr(output,1,80) preview from jobs where t=? and (u=? or ?) order by created desc limit 100',
-                t,
-                u,
-                admin,
+                """select id,u,sid,status,created,model,used,saved,json_extract(body,'$.kind') kind,
+                          substr(output,1,80) preview from jobs where """
+                + scope + " order by created desc limit 100", *params,
             ),
             totals=rows(
-                "select count(*) n,sum(status='error') errors,sum(used) used,sum(saved) saved,sum(used is null) missing from jobs where t=? and (u=? or ?)",
-                t,
-                u,
-                admin,
+                """select count(*) n,sum(status='error') errors,sum(used) used,
+                          sum(saved) saved,sum(used is null) missing from jobs where """
+                + scope, *params,
             )[0],
         )
         if admin:
@@ -768,16 +835,135 @@ def state(a=Depends(auth)):
         return info
 
 
+@app.get("/api/docs")
+def document_page(kind: str, before: str = "", a=Depends(auth)):
+    t, u, _ = a
+    scope = (t, u, kind)
+    with db() as c:
+        c.execute("begin")
+        condition, params = "", scope
+        if before:
+            cursor = c.execute(
+                "select rowid from docs where t=? and u=? and kind=? and id=?",
+                (*scope, before),
+            ).fetchone()
+            require(cursor)
+            condition, params = " and rowid<?", (*scope, cursor[0])
+        page = c.execute(
+            """select id,name,substr(body,1,100) preview from docs
+               where t=? and u=? and kind=?""" + condition + " order by rowid desc limit 31",
+            params,
+        ).fetchall()
+    return dict(items=[dict(row) for row in page[:30]],
+                before=page[29]["id"] if len(page) > 30 else "")
+
+
+@app.get("/api/docs/{key}")
+def document_detail(key: str, a=Depends(auth)):
+    t, u, _ = a
+    with db() as c:
+        row = c.execute(
+            "select id,kind,name,body from docs where id=? and t=? and u=?", (key, t, u)
+        ).fetchone()
+        require(row)
+        return dict(row)
+
+
+class ReceiptLookup(BaseModel):
+    key: str = Field(pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
+
+
+@app.post("/api/submissions/lookup")
+def lookup_submission(query: ReceiptLookup, a=Depends(auth)):
+    """Read a committed receipt without resending the task or taking a write lock."""
+    t, u, _ = a
+    with db() as c:
+        row = c.execute(
+            """select r.resource, j.status, m.id as timer from submission_receipts r
+               left join jobs j on (j.t,j.u,j.id)=(r.t,r.u,r.resource)
+               left join timers m on (m.t,m.u,m.id)=(r.t,r.u,r.resource)
+               where r.t=? and r.u=? and r.request_key=?""",
+            (t, u, query.key),
+        ).fetchone()
+    if not row:
+        return dict(state="unconfirmed")
+    if row["status"]:
+        return dict(state="job", id=row["resource"], status=row["status"])
+    return dict(state="timer" if row["timer"] else "removed", id=row["resource"])
+
+
+@app.get("/api/jobs")
+def session_jobs(sid: str, before: str = "", a=Depends(auth)):
+    """Browse the signed-in user's own session, including older job results."""
+    t, u, _ = a
+    with db() as c:
+        scope = (t, u, sid)
+        require(c.execute(
+            "select 1 from sessions where t=? and u=? and id=?", scope
+        ).fetchone())
+        condition, params = "", scope
+        if before:
+            cursor = c.execute(
+                "select created,id from jobs where t=? and u=? and sid=? and id=?",
+                (*scope, before),
+            ).fetchone()
+            require(cursor)
+            condition, params = " and (created,id)<(?,?)", (*scope, *cursor)
+        rows = c.execute(
+            """select id,u,sid,status,created,model,used,saved,json_extract(body,'$.kind') kind,
+                      substr(output,1,80) preview from jobs where t=? and u=? and sid=?"""
+            + condition + " order by created desc,id desc limit 31", params,
+        ).fetchall()
+        return dict(items=[dict(x) for x in rows[:30]],
+                    before=rows[29]["id"] if len(rows) > 30 else "")
+
+
+def can_retry(c, row, user):
+    if row["u"] != user or row["status"] not in ("cancelled", "error"):
+        return False
+    job = json.loads(row["body"])
+    return (not job.get("nightly")
+            and job["kind"] in ("模型", "AgentScope", "SOP", "检索", "ReMe", "评测", "OpenJudge")
+            and not c.execute("select 1 from launches where job=?", (row["id"],)).fetchone())
+
+
+@app.post("/api/job/{k}/retry")
+def retry_job(k: str, request: Request, a=Depends(auth)):
+    t, u, _ = a
+    with db(True) as c:
+        def create():
+            row = c.execute("select * from jobs where id=? and t=? and u=?", (k, t, u)).fetchone()
+            require(row)
+            if not can_retry(c, row, u):
+                raise HTTPException(409, "任务无法直接重试，请核对状态并从原入口操作")
+            new_id = submit(c, t, u, Job.model_validate_json(row["body"]))
+            log(c, t, u, "手动重试 " + k + " → " + new_id)
+            return dict(id=new_id)
+        return submit_once(c, t, u, request, {}, create)
+
+
 @app.get("/api/job/{k}")
-def detail(k: str, a=Depends(auth)):
+def detail(k: str, a=Depends(auth), if_status: str = ""):
     t, u, admin = a
     with db() as c:
+        if if_status in ("queued", "running"):
+            unchanged = c.execute(
+                "select 1 from jobs where id=? and t=? and (u=? or ?) and status=?",
+                (k, t, u, admin, if_status),
+            ).fetchone()
+            if unchanged:
+                return dict(id=k, status=if_status, unchanged=True)
         r = c.execute(
             "select * from jobs where t=? and (u=? or ?) and id=?", (t, u, admin, k)
         ).fetchone()
         require(r)
+        usage = c.execute(
+            "select attempts,hits,input_bytes from model_usage where job=?", (k,)
+        ).fetchone()
         return dict(
             **dict(r),
+            usage=dict(usage) if usage else None,
+            retryable=can_retry(c, r, u),
             reviews=[
                 dict(x) for x in c.execute("select * from reviews where id=? order by at", (k,))
             ],
@@ -815,53 +1001,70 @@ def check_run(key: str, a=Depends(auth)):
 
 
 @app.post("/api/jobs")
-def run(j: Job, a=Depends(auth)):
+def run(j: Job, request: Request, a=Depends(auth)):
     t, u, admin = a
+    if not j.text.strip():
+        raise HTTPException(422, "任务内容不能为空")
+    if j.context_mode == "single" and (j.kind not in MODEL_KINDS or j.remember):
+        raise HTTPException(422, "单次模式仅用于模型、AgentScope 和 SOP，不能自动写入记忆")
     with db(True) as c:
-        if j.kind == "RSI":
-            require(
-                admin
-                and cfg(c, t)[1]["rsi"]
-                and profiles(t).get("RSI", {}).get("privateVerified") is True
-            )
-        if j.nightly:
-            require(
-                j.kind
-                in [
-                    "检索",
-                    "模型",
-                    "AgentScope",
-                    "评测",
-                    "提示词优化",
-                    "本地迭代",
-                    "批量评测",
-                    "SOP",
-                    "RSI",
-                    "OpenJudge",
-                    "ReMe",
-                    "MCP",
-                    "代码",
-                ]
-            )
+        def create():
+            if j.kind == "RSI":
+                require(
+                    admin
+                    and cfg(c, t)[1]["rsi"]
+                    and profiles(t).get("RSI", {}).get("privateVerified") is True
+                )
+            if not j.nightly:
+                return dict(id=submit(c, t, u, j))
+            if j.kind == "SOP":
+                sop_steps(j.text)
+            require(j.kind in (
+                "检索", "模型", "AgentScope", "评测", "提示词优化", "本地迭代",
+                "批量评测", "SOP", "RSI", "OpenJudge", "ReMe", "MCP", "代码",
+            ))
             require(admin or j.kind not in ("RSI", "本地迭代"))
-            require(
-                c.execute(
-                    "select 1 from sessions where id=? and t=? and u=?", (j.sid, t, u)
-                ).fetchone()
-            )
+            require(c.execute(
+                "select 1 from sessions where id=? and t=? and u=?", (j.sid, t, u)
+            ).fetchone())
+            key = uid()
             c.execute(
                 "insert into timers values(?,?,?,?,?,?)",
-                (uid(), t, u, j.sid, dump(j.model_dump()), ""),
+                (key, t, u, j.sid, dump(j.model_dump()), ""),
             )
             log(c, t, u, "创建夜间任务")
-            return {}
-        return dict(id=submit(c, t, u, j))
+            return dict(id=key)
+        return submit_once(c, t, u, request, j.model_dump(), create)
 
 
 @app.post("/api/{kind}")
 def mutate(kind: str, b: dict, a=Depends(auth)):
     t, u, admin = a
     with db(True) as c:
+        if kind == "cancel":
+            job_id = b.get("id")
+            if not isinstance(job_id, str):
+                raise HTTPException(422, "请指定任务编号")
+            row = c.execute(
+                "select status from jobs where id=? and t=? and u=?", (job_id, t, u)
+            ).fetchone()
+            require(row)
+            status = row["status"]
+            if status == "queued":
+                c.execute(
+                    "update jobs set status='cancelled',updated=? where id=? and t=? and u=? and status='queued'",
+                    (time.time(), job_id, t, u),
+                )
+                log(c, t, u, "取消排队任务 " + job_id)
+            elif status != "cancelled":
+                message = {
+                    "running": "任务已开始运行，无法取消",
+                    "done": "任务已完成，无法取消",
+                    "error": "任务已失败，无需取消",
+                    "unknown": "执行结果待核对，无法取消",
+                }
+                raise HTTPException(409, message.get(status, "当前状态无法取消"))
+            return dict(id=job_id, status="cancelled")
         rev, p = cfg(c, t)
         name = str(b.get("name", "")).strip()[:80]
         k = uid()
@@ -887,11 +1090,6 @@ def mutate(kind: str, b: dict, a=Depends(auth)):
             c.execute(
                 "delete from " + kind + " where t=? and u=? and id=?",
                 (t, u, b.get("id")),
-            )
-        elif kind == "cancel":
-            c.execute(
-                "update jobs set status='cancelled' where id=? and t=? and u=? and status='queued'",
-                (b.get("id"), t, u),
             )
         elif kind == "member":
             require(

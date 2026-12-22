@@ -7,3 +7,10 @@ button,input,select,textarea{font:inherit;border:1px solid #dcdfe7;border-radius
 @media(max-width:1150px){.tiles{grid-template-columns:repeat(3,1fr)}.extra{display:none}.home h1{font-size:27px}}
 @media(max-width:920px){header{position:sticky}.wide{display:none}nav{display:none;width:210px;background:#f6f7fc}body.fold nav{display:block;box-shadow:10px 5px 18px #14223317}main{left:8px;right:8px;padding:20px}.dots{margin:-20px;padding:20px}.tiles{grid-template-columns:repeat(2,1fr)}.home .cols{grid-template-columns:1fr}.steps{flex-wrap:wrap}.steps>*{flex-basis:40%}}
 @media(max-width:620px){header>div{padding:0 7px;gap:5px}header strong{font-size:17px}.user,header input,.tiny{display:none}.home h1{font-size:23px}.tiles{grid-template-columns:1fr}.banner{flex-direction:column;padding:18px}.banner img{width:100%}.steps>*{flex-basis:100%}.bigstep{margin:0;font-size:32px}.steps .xx{min-height:0}.role{font-size:12px;padding:4px}.ask{padding:11px}.ask .row{gap:3px}.ask select{padding:6px}.dots{padding:13px}.notice{padding:10px}header select{max-width:100px}}
+
+.ask #modeStatus {font-size:13px;color:#476180;min-width:120px}
+.ask #modelOptions {border-top:1px solid #e8ecf4;padding:0 0 4px}
+.ask #modelOptions label {margin:0;white-space:nowrap}
+.ask #modelOptions input {vertical-align:middle;accent-color:#165dff}
+.ask #contextHint {display:block;line-height:1.65}
+.ask [hidden] {display:none}

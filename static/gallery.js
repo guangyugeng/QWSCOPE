@@ -81,6 +81,7 @@ function openTemplate(i) {
     await go("Harness");
     if(page==="Harness") {
       $("#kind").value = kind;
+      updateMode();
       $("#text").value = text;
       if(b==="代码") $("#task").value="code";
       $("#text").focus();

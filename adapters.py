@@ -55,9 +55,10 @@ def generate(cfg, alias, prompt):
             max_tokens=2048,
         ),
     )
-    return result["choices"][0]["message"]["content"], result.get("usage", {}).get(
-        "total_tokens"
-    )
+    # Some compatible gateways explicitly send null when metering is unavailable.
+    usage = result.get("usage")
+    tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+    return result["choices"][0]["message"]["content"], tokens
 
 
 def commands(lang, code, packages, source):

@@ -5,7 +5,7 @@ import os
 import time
 from collections import defaultdict
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import ValidationError
 
 # Fields are also the UI form schema. A trailing '?' denotes an optional field.
@@ -299,12 +299,14 @@ def register(s):
                         **overview(c,t,u,admin,hours))
 
     @s.app.post("/api/runtime/{key}/invoke")
-    def invoke(key:str,b:dict,a=Depends(s.auth)):
+    def invoke(key:str,b:dict,request:Request,a=Depends(s.auth)):
         t,u,admin=a
         with s.db(True) as c:
-            resource(c,t,u,key,"智能体运行时")
-            s.log(c,t,u,"调用运行时 "+key)
-            return launch(s,c,t,u,admin,dict(b,id=key),s.profiles(t))
+            def create():
+                resource(c,t,u,key,"智能体运行时")
+                s.log(c,t,u,"调用运行时 "+key)
+                return launch(s,c,t,u,admin,dict(b,id=key),s.profiles(t))
+            return s.submit_once(c,t,u,request,b,create)
 
     @s.app.get("/api/console/history/{key}")
     def history(key:str,a=Depends(s.auth)):
@@ -314,16 +316,19 @@ def register(s):
                 where id=? and t=? and (owner=? or (owner='' and ?)) order by rev desc""",(key,t,u,admin))]
 
     @s.app.post("/api/console/{op}")
-    def change(op:str,b:dict,a=Depends(s.auth)):
+    def change(op:str,b:dict,request:Request,a=Depends(s.auth)):
         t,u,admin=a
         p=s.profiles(t)
         with s.db(True) as c:
             key=b.get("id","")
             check(isinstance(key,str) and len(key)<=64)
             now=time.time()
-            s.log(c,t,u,"控制台 "+op)
             if op=="launch":
-                return launch(s,c,t,u,admin,b,p)
+                def create():
+                    s.log(c,t,u,"控制台 launch")
+                    return launch(s,c,t,u,admin,b,p)
+                return s.submit_once(c,t,u,request,b,create)
+            s.log(c,t,u,"控制台 "+op)
             if op=="assign":
                 s.require(admin)
                 reviewer=b.get("reviewer")
