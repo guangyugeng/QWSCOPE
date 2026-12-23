@@ -8,12 +8,13 @@ from offline import endpoint
 def recall(records, query, limit=5):
     # Rebuild entirely from the authenticated user's records. Do not share files
     # or unpickle indexes between tenants.
+    if not records:
+        return []
+
     from reme.components.keyword_index.bm25_index import BM25Index
     from reme.components.tokenizer import RegexTokenizer
 
     async def search():
-        if not records:
-            return []
         index = BM25Index()
         index.tokenizer = RegexTokenizer(filter_stopwords=False)
         await index.add_docs(

@@ -1,11 +1,12 @@
 """Tenant-scoped control plane. Runtime work stays on the existing job queue."""
 import json
 import math
+import tenancy as mt
 import os
 import time
 from collections import defaultdict
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import ValidationError
 
 # Fields are also the UI form schema. A trailing '?' denotes an optional field.
@@ -191,8 +192,26 @@ def overview(c,t,u,admin,hours):
       from jobs where t=? and (u=? or ?) and created>=? order by created desc""",(t,u,admin,start)).fetchall()
     rates=dict(c.execute("select model,rate from tariffs where t=?",(t,)))
     groups=defaultdict(list)
+    # Keep member observations unchanged. In the admin bill, split completed
+    # multi-model jobs by their measured calls. No external reports or double billing.
+    usage = defaultdict(list)
+    if admin:
+        for item in c.execute("""select g.task, g.model, sum(g.total) tokens,
+                         max(g.state='missing') missing
+                  from tg_calls g join jobs j on g.tenant=j.t and g.task=j.id
+                  where g.tenant=? and g.source='local' and j.created>=?
+                    and j.status in ('done','error','unknown')
+                    and g.state in ('ok','missing','error','cached')
+                  group by g.task, g.model""", (t,start)):
+            usage[item["task"]].append(item)
     for row in rows:
-        groups[row["model"] or "未分配",row["kind"]].append(row)
+        if row["id"] in usage:
+            for call in usage[row["id"]]:
+                groups[call["model"],row["kind"]].append(
+                    dict(row, used=call["tokens"] if call["tokens"] or not call["missing"] else None)
+                )
+        else:
+            groups[row["model"] or "未分配",row["kind"]].append(row)
     costs=[]
     for (model,kind),items in groups.items():
         s=stats(items)
@@ -257,9 +276,14 @@ def launch(s,c,t,u,admin,b,p):
         job=s.Job(**args)
     except ValidationError:
         raise HTTPException(422,"会话或输入无效，合并后最多 12000 字符")
+    mt.allow(c,t,u,"evaluate" if item["kind"] in EXPERIMENTS else "design")
     k=s.submit(c,t,u,job)
     c.execute("insert into launches values(?,?,?,?)",(k,item["id"],item["rev"],s.dump(meta)))
     return {"id":k}
+
+
+def operation(kind):
+    return "evaluate" if kind in EXPERIMENTS or kind in ("评测对象","数据中心","评估器中心") else "design"
 
 
 def register(s):
@@ -269,10 +293,15 @@ def register(s):
         check(hours in (1,24,168,720))
         p=s.profiles(t)
         with s.db() as c:
+            rights=mt.grants(c,t,u)
             choices=catalog(c,t,u,p,admin)
+            if "design" not in rights:
+                choices["技能"]=[]
             records=[]
             for r in c.execute("""select * from current_bp where t=? and
                     (owner=? or (owner='' and ?)) order by stamp desc""",(t,u,admin)):
+                if operation(r["kind"]) not in rights:
+                    continue
                 spec=json.loads(r["spec"])
                 status=credential(p,spec["绑定服务"]) if r["kind"]=="凭据管理" else ""
                 records.append({**dict(r),"spec":spec,"binding":status})
@@ -299,31 +328,39 @@ def register(s):
                         **overview(c,t,u,admin,hours))
 
     @s.app.post("/api/runtime/{key}/invoke")
-    def invoke(key:str,b:dict,a=Depends(s.auth)):
+    def invoke(key:str,b:dict,request:Request,a=Depends(s.auth)):
         t,u,admin=a
         with s.db(True) as c:
-            resource(c,t,u,key,"智能体运行时")
-            s.log(c,t,u,"调用运行时 "+key)
-            return launch(s,c,t,u,admin,dict(b,id=key),s.profiles(t))
+            def create():
+                resource(c,t,u,key,"智能体运行时")
+                s.log(c,t,u,"调用运行时 "+key)
+                return launch(s,c,t,u,admin,dict(b,id=key),s.profiles(t))
+            return s.submit_once(c,t,u,request,b,create)
 
     @s.app.get("/api/console/history/{key}")
     def history(key:str,a=Depends(s.auth)):
         t,u,admin=a
         with s.db() as c:
+            kind=c.execute("select kind from current_bp where id=? and t=? and (owner=? or (owner='' and ?))",(key,t,u,admin)).fetchone()
+            if kind:
+                mt.allow(c,t,u,operation(kind[0]))
             return [dict(r) for r in c.execute("""select rev,name,active,spec,stamp from blueprints
                 where id=? and t=? and (owner=? or (owner='' and ?)) order by rev desc""",(key,t,u,admin))]
 
     @s.app.post("/api/console/{op}")
-    def change(op:str,b:dict,a=Depends(s.auth)):
+    def change(op:str,b:dict,request:Request,a=Depends(s.auth)):
         t,u,admin=a
         p=s.profiles(t)
         with s.db(True) as c:
             key=b.get("id","")
             check(isinstance(key,str) and len(key)<=64)
             now=time.time()
-            s.log(c,t,u,"控制台 "+op)
             if op=="launch":
-                return launch(s,c,t,u,admin,b,p)
+                def create():
+                    s.log(c,t,u,"控制台 launch")
+                    return launch(s,c,t,u,admin,b,p)
+                return s.submit_once(c,t,u,request,b,create)
+            s.log(c,t,u,"控制台 "+op)
             if op=="assign":
                 s.require(admin)
                 reviewer=b.get("reviewer")
@@ -357,12 +394,15 @@ def register(s):
                         c.execute("insert into sessions values(?,?,?,?,?)",(s.uid(),t,u,s.cfg(c,t)[0],row["name"]))
                     else:
                         check(isinstance(row.get("body"),str) and 0<len(row["body"].strip())<=30000)
+                        mt.content_guard(c,t,u,kind)
+                        mt.storage_guard(c,t,row["body"])
                         c.execute("insert into docs values(?,?,?,?,?,?)",(s.uid(),t,u,kind,row["name"],row["body"]))
                 return {"count":len(rows)}
             check(op in ("save","toggle","rollback"),"不支持的操作",404)
             kind=b.get("kind")
             check(isinstance(kind,str) and kind in SCHEMA)
             s.require(admin or kind not in ADMIN)
+            mt.allow(c,t,u,operation(kind))
             owner="" if kind in ADMIN else u
             prev=resource(c,t,owner,key,kind,False) if key else None
             rev=prev["rev"] if prev else 0

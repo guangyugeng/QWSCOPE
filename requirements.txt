@@ -9,3 +9,4 @@ py-openjudge==0.2.5
 opentelemetry-sdk==1.46.2
 opentelemetry-exporter-otlp-proto-http==1.46.2
 alibabacloud-agentloop20260520==2.11.0
+-r office-requirements.txt

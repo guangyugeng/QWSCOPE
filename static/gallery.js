@@ -1,5 +1,5 @@
 // Local prompt blueprints. No remote template assets or cloud provisioning.
-const galleryItems = [
+const adminTemplates = [
   ["电商营销视频生成","营销策划","视频导演","根据产品卖点和目标人群，规划短视频脚本、分镜与投放文案。","一款面向通勤人群的轻量背包，15 秒","逐镜列出时长、构图、字幕和旁白，核对总时长。"],
   ["智能问数助手","数据分析","SQL","从业务问题出发，梳理数据口径，生成查询并解读提供的数据。","订单表 orders 有日期 dt 和金额 amount，按月统计销售额","确认表和字段，给出只读 SQL、口径和异常检查。没有结果时不要编造数值。"],
   ["漫剧生成","角色设定","故事分镜","将故事大纲拆成角色卡、场景、对白和连续镜头。","一只猫在海边捡到来自未来的信","写出三幕剧情和六个镜头，保持角色外观一致。"],
@@ -20,10 +20,50 @@ const galleryItems = [
   ["Agent Callback 能力","回调","事件","设计智能体运行前后的事件处理。","记录每次调用耗时","给出回调伪代码、错误路径和脱敏策略。"],
   ["Agent Skills","技能","复用","提炼可复用的技能指令。","把会议纪要转换成行动清单","按触发条件、输入、操作、输出和示例整理。"],
   ["A2A Agent 协作","A2A","协议","设计跨智能体任务交接示例。","让翻译助手把结果交给校对助手","给出请求、响应和失败重试示例，不实际发送。"]
-];
+].map(([name,a,b,desc,sample,rule,kind],i) => ({
+  name,a,b,desc,sample,rule,kind,group:i<12?"场景模板":"入门模板"
+}));
 
-function galleryArt(i) {
-  const [,a,b] = galleryItems[i];
+const userTemplates = [
+  {
+    name:"装备维修保障智能体", a:"故障分析", b:"维修工单",
+    desc:"根据故障现象和维保记录，整理排查清单、备件需求和复验项目。",
+    sample:"空压机 A-03 本周两次高温停机，上次保养更换了空气滤芯。请整理维修工单，列出需要补查的记录。",
+    rule:"按设备编号、故障时间线、已知现象、待验证原因和所需证据整理工单。列出待核对的备件和复验项目。缺少手册依据时不推定故障结论、备件型号或验收阈值，交由维修人员确认。",
+    hue:217, icon:"M52 15l-11 11-7-7L45 8a16 16 0 0 0-21 20L9 43a8 8 0 0 0 12 12l15-15a16 16 0 0 0 16-25Z M16 48l1-1"
+  },
+  {
+    name:"流程运营管控智能体", a:"流程监控", b:"超时预警",
+    desc:"对照流程时限和节点记录，找出积压环节，按优先级列出督办事项。",
+    sample:"采购审批限时 24 小时。单据 A 在部门审核停留 30 小时，B 在财务复核停留 21 小时，C 缺少进入时间。请按剩余时限安排督办。",
+    rule:"按单据列出当前节点、时限、已用时间、剩余或超时时长。先列超时项，再按剩余时间升序排列。单列信息不足项，给出需要补录的字段。为各项建议跟进岗位、动作和复查时间，不声称已催办。",
+    hue:174, icon:"M7 8h18v14H7Z M39 42h18v14H39Z M25 15h23v18m-7-7 7 7 7-7 M39 49H16V31m-7 7 7-7 7 7"
+  },
+  {
+    name:"MBSE需求管理智能体", a:"需求追溯", b:"验证矩阵",
+    desc:"将原始需求拆成可验证的条目，建立需求、模型元素与测试用例的追溯矩阵。",
+    sample:"需求 REQ-01：监测系统应在检测到异常后 2 秒内显示告警，并保存告警记录。现有模块为告警界面和事件存储，用例 TC-01 检查告警显示延迟。请分析验证覆盖情况。",
+    rule:"保留原始需求编号和来源，按单一职责拆分子需求。以表格列出父子需求、模型元素、验证方法、验收准则和用例编号。区分已有关系与建议关系，指出未覆盖项及歧义。缺失的阈值、编号或模型关系标为待确认。",
+    hue:256, icon:"M22 6h20v14H22Z M5 43h20v14H5Z M39 43h20v14H39Z M32 20v11M15 43V31h34v12"
+  },
+  {
+    name:"日常办公智能体", a:"会议纪要", b:"公文写作",
+    desc:"从会议记录中提炼决议和待办，起草通知、工作周报与跟进邮件。",
+    sample:"项目例会决定周五评审新版方案。小陈周三前汇总意见，小李负责更新文档，评审地点待定。请整理会议纪要，并起草评审通知。",
+    rule:"根据用户要求选择纪要、通知、周报或邮件格式。区分已确认决议和待讨论事项。按任务、负责人、截止时间和交付物整理待办，未提供的内容标为待确认。仅输出草稿，不代发。",
+    hue:199, icon:"M14 6h23l13 13v39H14Z M37 6v14h13 M23 30h18 M23 39h18 M23 48h10"
+  }
+].map(item => ({...item,group:"业务智能体"}));
+
+function galleryItems() {
+  return admin ? adminTemplates : userTemplates;
+}
+
+function galleryArt(item,i) {
+  const {a,b,icon,hue} = item;
+  if (icon) return `<span class="g-symbol" aria-hidden="true" style="--h:${hue}">
+    <svg viewBox="0 0 64 64"><path d="${icon}" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </span>`;
   const icons = ["M17 23H43V44H17Z M43 30L53 24V43L43 37","M14 48V33H21V48Z M29 48V15H36V48Z M44 48V24H51V48Z","M23 14L51 32L23 50Z","M17 33L28 44L49 19","M14 31H50M18 38H46M21 45H43","M9 33H21L28 17L37 47L44 33H56","M12 16H52V42H30L19 51V42H12Z","M10 30L53 11L37 53L30 36Z","M23 18L9 32L23 46M41 18L55 32L41 46M36 13L28 51"];
   return `<span class="ga" aria-hidden="true" style="--h:${[218,234,204,220,258,198][i%6]}">
     <span class="ga-label">${a}</span><span class="ga-label">${b}</span>
@@ -32,8 +72,10 @@ function galleryArt(i) {
 }
 
 function showGallery(query = "", offset = 0) {
-  main.innerHTML = `<div class="gallery">
-    <div class="center"><h1>应用广场</h1><small>从入门示例到业务场景，使用模板创建内网智能体</small>
+  const items = galleryItems();
+  const groups = [...new Set(items.map(item => item.group))];
+  main.innerHTML = `<div class="gallery${admin?"":" g-user"}">
+    <div class="center"><h1>应用广场</h1><small>${admin?"从入门示例到业务场景，使用模板创建内网智能体":"选择业务场景，查看示例并创建个人智能体"}</small>
     <input id="gSearch" type="search" aria-label="搜索模板" placeholder="请输入名称、标签或者描述进行搜索" value="${esc(query)}"></div>
     <div id="gResults" aria-live="polite"></div>
     <details><summary>工作区快捷入口</summary>${["知识库","智能体","代码沙箱","评测","记忆库","SOP","定时任务","技能"].map(x=>goBtn(x,"link")).join("")}</details>
@@ -41,15 +83,15 @@ function showGallery(query = "", offset = 0) {
   const search = $("#gSearch");
   function filter(q) {
     const terms = q.toLowerCase().trim().split(/\s+/);
-    $("#gResults").innerHTML = ["场景模板","入门模板"].map((group,n)=>{
-      const cards = galleryItems.map((item,i)=>{
-        const [name,a,b,desc] = item;
+    $("#gResults").innerHTML = groups.map(group=>{
+      const cards = items.map((item,i)=>{
+        const {name,a,b,desc} = item;
         const keywords = [group,name,a,b,desc].join(" ").toLowerCase();
-        if ((i>=12)!==Boolean(n) || !terms.every(t=>keywords.includes(t))) return "";
-        return `<button class="g-card" onclick="openTemplate(${i})">${galleryArt(i)}
-          <span class="g-copy"><strong>${name}</strong><small>${n?"入门模板":"内网"} · ${a}</small><span>${desc}</span></span></button>`;
+        if (item.group!==group || !terms.every(t=>keywords.includes(t))) return "";
+        return `<button class="g-card" onclick="openTemplate(${i})">${galleryArt(item,i)}
+          <span class="g-copy"><strong>${name}</strong><small>${admin ? (group==="入门模板"?group:"内网")+" · "+a : a+" · "+b}</small><span>${desc}</span></span></button>`;
       }).join("");
-      return cards ? `<h2>${group}<small>${n?"从基础能力开始练习":"选择模板查看案例与配置"}</small></h2><div class="g-list">${cards}</div>` : "";
+      return cards ? `<h2>${group}<small>${group==="入门模板"?"从基础能力开始练习":"选择模板查看案例与配置"}</small></h2><div class="g-list">${cards}</div>` : "";
     }).join("") || '<p class="center">没有匹配的模板。<button class="link" onclick="showGallery()">清空搜索</button></p>';
   }
   search.oninput = ()=>filter(search.value);
@@ -58,15 +100,16 @@ function showGallery(query = "", offset = 0) {
 }
 
 function openTemplate(i) {
-  const [name,a,b,desc,sample,rule,kind="模型"] = galleryItems[i];
+  const item = galleryItems()[i];
+  const {name,b,desc,sample,rule,kind="模型"} = item;
   const q = val("gSearch"), y = main.scrollTop;
   const prompt = rule ? [desc,rule,"用户输入："].join("\n") : "";
   main.scrollTop = 0;
   main.innerHTML = `<div class="gallery g-detail">
     <button class="link" id="gBack">‹ 返回应用广场</button>
     <div class="g-hero"><div><h1>${name}</h1><b>模板简介</b><p>${desc}</p>
-    <div class="row"><button class="blue" id="gSave">创建智能体</button><button id="gTest">在 Harness 调试</button><button id="gCode">查看代码</button></div></div>${galleryArt(i)}</div>
-    <p>创建后将指令保存到个人智能体列表。调试使用「${kind}」，需在工作台点击运行。创作类模板输出文本方案。</p>
+    <div class="row">${name==="日常办公智能体"?goBtn("办公文档","blue"):""}<button class="blue" id="gSave">创建智能体</button><button id="gTest">在 Harness 调试</button><button id="gCode">查看代码</button></div></div>${galleryArt(item,i)}</div>
+    <p>创建后将指令保存到个人智能体列表。调试使用「${kind}」，需在工作台点击运行。${admin?"创作类模板输出文本方案。":"调试时会同时带入模板指令和示例输入。"}</p>
     <h2>场景案例</h2><label>示例输入<textarea id="gExample" rows="3" maxlength="4000">${sample}</textarea></label>
     <label>智能体名称<input id="gName" maxlength="80" value="${name}"></label>
     <label>模板指令<textarea id="gPrompt" rows="5" maxlength="25000">${prompt||sample}</textarea></label>
@@ -81,6 +124,7 @@ function openTemplate(i) {
     await go("Harness");
     if(page==="Harness") {
       $("#kind").value = kind;
+      updateMode();
       $("#text").value = text;
       if(b==="代码") $("#task").value="code";
       $("#text").focus();

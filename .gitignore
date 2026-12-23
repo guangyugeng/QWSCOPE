@@ -68,3 +68,16 @@ wheels/
 *.whl
 *.whl.part*
 *.db-*
+
+# AgentOps private office runtime and offline media
+.agentops/
+office-dist/
+
+# Tenant stores, deployment profiles and local tooling
+*.tenants/
+*.sqlite-*
+*.sqlite3-*
+.codex/
+*.db.*
+*.token
+services.local.json
