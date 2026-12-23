@@ -8,6 +8,8 @@
 
 ## 一、现有能力与验证范围
 
+**主分支更新。** [合并提交 9254536](https://github.com/guangyugeng/QWSCOPE/commit/9254536d3c628d047c0a2571bf7c9578e796ecae) 已将七个功能分支合入 `main`。其中的[回放脚本](https://github.com/guangyugeng/QWSCOPE/blob/9254536d3c628d047c0a2571bf7c9578e796ecae/benchmark_token_economy.py)与[治理说明](https://github.com/guangyugeng/QWSCOPE/blob/9254536d3c628d047c0a2571bf7c9578e796ecae/TOKEN_GOVERNANCE.md)均与本次测试版本一致。下表保留合并前的主分支基线和实际回放版本，便于复现。合并后的整套服务仍需在目标内网验收。
+
 | 核对对象 | 已核实的能力 | 对试点的影响 |
 | --- | --- | --- |
 | [主分支基线 38a3b22](https://github.com/guangyugeng/QWSCOPE/blob/38a3b226c48e36a42afcd1da64d447b52e55c49f/README.md) | 按任务路由到内网模型，支持默认关闭的会话内精确缓存。租户、成员、会话、模型与请求上下文等均需匹配，缓存保存一小时。 | 可先用同一会话的相同单步 SOP 复测。普通对话会改变历史，重复提问也可能不命中。 |
